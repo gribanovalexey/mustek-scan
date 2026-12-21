@@ -1,0 +1,77 @@
+; scadrv60.inf  -- Windows Still Image Setup File
+; Copyright 2026 Hamrick Software
+; Manufacturer:  Hamrick Software - www.hamrick.com
+;
+; This file lets you use scanners on Windows without
+; first installing any software from the manufacturer.
+;
+; You can connect USB scanners, SCSI scanners, SCSI
+; scanners with USB->SCSI and Firewire->SCSI adapters
+; and Firewire scanners.
+;
+; To remove this driver before you install the
+; manufacturer's software, go into Device Manager,
+; open Imaging devices, then click on the scanner name
+; with the right mouse button and choose Uninstall.
+
+[Version]
+Signature="$CHICAGO$"
+Class=Image
+ClassGUID={6bdd1fc6-810f-11d0-bec7-08002be2092f}
+Provider=%Provider%
+DriverVer=08/21/2006,1.0.0.199
+CatalogFile=scadrv60.cat
+
+[SourceDisksFiles]
+
+[Manufacturer]
+%Mfg%=Models,NTamd64
+
+[Models.NTamd64]
+; USB scanners
+"Mustek ScanExpress A3 USB"                  = USBScanner,USB\Vid_055f&Pid_0210
+[USBScanner]
+Include=sti.inf
+Needs=STI.USBSection
+SubClass=StillImage
+DeviceType=1
+DeviceSubType=1
+Capabilities=0
+
+[USBScanner.Services]
+Include=sti.inf
+Needs=STI.USBSection.Services
+
+;---------------- SCSIScanner ------------------------
+
+[SCSIScanner]
+Include=sti.inf
+Needs=STI.SCSISection
+SubClass=StillImage
+DeviceType=1
+DeviceSubType=1
+Capabilities=0
+
+[SCSIScanner.Services]
+Include=sti.inf
+Needs=STI.SCSISection.Services
+
+;---------------- SBP2Scanner ------------------------
+
+[SBP2Scanner]
+Include=sti.inf
+Needs=STI.SBP2Section
+SubClass=StillImage
+DeviceType=1
+DeviceSubType=2
+Capabilities=0
+
+[SBP2Scanner.Services]
+Include=sti.inf
+Needs=STI.SBP2Section.Services
+
+;-----------------------------------------------------
+
+[Strings]
+Provider="Hamrick Software"
+Mfg="Hamrick Software"

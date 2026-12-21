@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+*.log
+
+# Собранные EXE, установщики и архивы — не храним в git.
+dist/
+win7/dist/
+installer/output/
+*.zip
+
