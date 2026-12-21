@@ -9,8 +9,10 @@ from __future__ import annotations
 import queue
 import os
 import sys
+import time
 import threading
 import traceback
+import uuid
 from datetime import datetime
 from pathlib import Path
 
@@ -45,13 +47,20 @@ PRESETS = [
 ]
 
 CUSTOM_RECIPE = "Свои настройки"
-SCAN_RECIPES = [
-    ("Документ A4 — 300 dpi, цветной", MODES[0], "A4 — 210 × 297 мм", "300 dpi"),
-    ("Документ A4 — 300 dpi, серый", MODES[1], "A4 — 210 × 297 мм", "300 dpi"),
-    ("Текст A4 — 150 dpi, серый", MODES[1], "A4 — 210 × 297 мм", "150 dpi"),
-    ("Фото A3 — 300 dpi, цветной", MODES[0], "A3 — 297 × 420 мм", "300 dpi"),
-    ("Черновик A4 — 75 dpi, серый", MODES[1], "A4 — 210 × 297 мм", "75 dpi"),
-    ("Вся область — 300 dpi, цветной", MODES[0], "Вся область — 297 × 433 мм", "300 dpi"),
+SCAN_PRESETS_FILE = "scan-presets.json"
+DEFAULT_SCAN_RECIPES = [
+    {"id": "doc-a4-300-color", "name": "Документ A4 — 300 dpi, цветной",
+     "mode": MODES[0], "format": "A4 — 210 × 297 мм", "dpi": "300 dpi"},
+    {"id": "doc-a4-300-gray", "name": "Документ A4 — 300 dpi, серый",
+     "mode": MODES[1], "format": "A4 — 210 × 297 мм", "dpi": "300 dpi"},
+    {"id": "text-a4-150-gray", "name": "Текст A4 — 150 dpi, серый",
+     "mode": MODES[1], "format": "A4 — 210 × 297 мм", "dpi": "150 dpi"},
+    {"id": "photo-a3-300-color", "name": "Фото A3 — 300 dpi, цветной",
+     "mode": MODES[0], "format": "A3 — 297 × 420 мм", "dpi": "300 dpi"},
+    {"id": "draft-a4-75-gray", "name": "Черновик A4 — 75 dpi, серый",
+     "mode": MODES[1], "format": "A4 — 210 × 297 мм", "dpi": "75 dpi"},
+    {"id": "full-300-color", "name": "Вся область — 300 dpi, цветной",
+     "mode": MODES[0], "format": "Вся область — 297 × 433 мм", "dpi": "300 dpi"},
 ]
 
 
@@ -80,6 +89,9 @@ class ScanApp:
         self.current_image: Image.Image | None = None
         self.current_dpi = 300
         self.current_color = True
+        self._scan_started_at = None
+        self._scan_timer_job = None
+        self._last_scan_elapsed = None
         self._preview_photo = None
         self._resize_job = None
         self._filesize_hint = ""
@@ -272,7 +284,13 @@ class ScanApp:
         row += 1
         self.progress = ttk.Progressbar(inner, mode="indeterminate",
                                         style="Thin.Horizontal.TProgressbar")
-        self.progress.grid(row=row, column=0, sticky="ew", pady=(18, 8))
+        self.progress.grid(row=row, column=0, sticky="ew", pady=(14, 6))
+        row += 1
+        self.elapsed_var = tk.StringVar(value="Время сканирования: —")
+        self.elapsed_label = tk.Label(inner, textvariable=self.elapsed_var,
+                                      bg=CARD, fg=MUTED, font=(FONT, 9, "bold"),
+                                      anchor="w")
+        self.elapsed_label.grid(row=row, column=0, sticky="w", pady=(0, 2))
         row += 1
         self.status_var = tk.StringVar(value="Готов к работе")
         self.status_label = tk.Label(inner, textvariable=self.status_var, bg=CARD,
@@ -689,6 +707,36 @@ class ScanApp:
         preset = next((code for title, code in PRESETS if title == self.preset_var.get()), "A4")
         return preset_request(preset, dpi=dpi, color=color)
 
+    def _tick_scan_timer(self):
+        self._scan_timer_job = None
+        if not self.scanning or self._scan_started_at is None:
+            return
+        elapsed = time.monotonic() - self._scan_started_at
+        self.elapsed_var.set(
+            f"Время сканирования: {_format_duration(elapsed)}")
+        if self.root.winfo_exists():
+            self._scan_timer_job = self.root.after(250, self._tick_scan_timer)
+
+    def _stop_scan_timer(self, success=False):
+        if self._scan_timer_job is not None:
+            try:
+                self.root.after_cancel(self._scan_timer_job)
+            except Exception:
+                pass
+            self._scan_timer_job = None
+        if self._scan_started_at is None:
+            return 0.0
+        elapsed = time.monotonic() - self._scan_started_at
+        self._scan_started_at = None
+        self._last_scan_elapsed = elapsed
+        self.elapsed_var.set(
+            f"Время сканирования: {_format_duration(elapsed)}")
+        try:
+            self.elapsed_label.configure(fg="#1a7f37" if success else MUTED)
+        except tk.TclError:
+            pass
+        return elapsed
+
     def start_scan(self):
         if self.scanning:
             return
@@ -696,6 +744,17 @@ class ScanApp:
             self.cancel_crop_mode()
         request = self._selected_settings()
         self.scanning = True
+        if self._scan_timer_job is not None:
+            try:
+                self.root.after_cancel(self._scan_timer_job)
+            except Exception:
+                pass
+            self._scan_timer_job = None
+        self._scan_started_at = time.monotonic()
+        self._last_scan_elapsed = None
+        self.elapsed_var.set("Время сканирования: 00:00")
+        self.elapsed_label.configure(fg=ACCENT)
+        self._scan_timer_job = self.root.after(250, self._tick_scan_timer)
         self.cancel_event = threading.Event()
         self.scan_btn.configure(state="disabled")
         self.cancel_btn.configure(state="normal")
@@ -763,7 +822,9 @@ class ScanApp:
         depth = "цветной" if color else "оттенки серого"
         self.result_info_var.set(
             f"{w} × {h} px  ·  {dpi} dpi  ·  {depth}  ·  {xs:.0f} × {ys:.0f} мм")
-        self.status_var.set("Готово. Изображение можно сохранить.")
+        elapsed = self._stop_scan_timer(success=True)
+        self.status_var.set(
+            f"Готово за {_format_duration(elapsed)}. Изображение можно сохранить.")
         self.status_label.configure(fg="#1a7f37")
         self.save_btn.configure(state="normal")
         self.rotate_left_btn.configure(state="normal")
@@ -791,9 +852,12 @@ class ScanApp:
                 elif kind == "image":
                     self._on_image(*msg[1:])
                 elif kind == "cancelled":
-                    self.status_var.set("Сканирование отменено.")
+                    elapsed = self._stop_scan_timer(success=False)
+                    self.status_var.set(
+                        f"Сканирование отменено ({_format_duration(elapsed)}).")
                     self.status_label.configure(fg=MUTED)
                 elif kind == "error":
+                    self._stop_scan_timer(success=False)
                     self.status_var.set("Ошибка сканирования.")
                     self.status_label.configure(fg="#b42318")
                     self.progress.stop()
@@ -802,6 +866,8 @@ class ScanApp:
                         f"{msg[1]}\n\nПодробности записаны в last-error.log.",
                         parent=self.root)
                 elif kind == "finished":
+                    if self._scan_started_at is not None:
+                        self._stop_scan_timer(success=False)
                     if self._finish_scanning_ui():
                         return
         except queue.Empty:
@@ -923,7 +989,7 @@ def _load_twain_settings() -> dict:
 
 
 def _save_twain_settings(dpi: int, color: bool, preset: str,
-                         calibration: bool) -> None:
+                         calibration: bool, recipe_id: str = "") -> None:
     import json
     try:
         path = _app_data_dir() / TWAIN_SETTINGS_FILE
@@ -933,9 +999,74 @@ def _save_twain_settings(dpi: int, color: bool, preset: str,
             "color": bool(color),
             "preset": str(preset),
             "calibration": bool(calibration),
+            "recipe_id": str(recipe_id or ""),
         }, ensure_ascii=False, indent=2), encoding="utf-8")
     except Exception:
         pass
+
+
+def _format_duration(seconds: float) -> str:
+    total = max(0, int(round(seconds)))
+    hours, rest = divmod(total, 3600)
+    minutes, secs = divmod(rest, 60)
+    if hours:
+        return f"{hours}:{minutes:02d}:{secs:02d}"
+    return f"{minutes:02d}:{secs:02d}"
+
+
+def _default_scan_recipes() -> list[dict]:
+    return [dict(recipe) for recipe in DEFAULT_SCAN_RECIPES]
+
+
+def _sanitize_recipe(raw) -> dict | None:
+    if not isinstance(raw, dict):
+        return None
+    name = str(raw.get("name", "")).strip()
+    mode = raw.get("mode")
+    fmt = raw.get("format")
+    dpi = raw.get("dpi")
+    if not name or mode not in MODES or dpi not in DPIS:
+        return None
+    if fmt not in {title for title, _code in PRESETS}:
+        return None
+    recipe_id = str(raw.get("id") or "").strip() or f"custom-{uuid.uuid4().hex[:8]}"
+    return {"id": recipe_id[:64], "name": name[:80],
+            "mode": mode, "format": fmt, "dpi": dpi}
+
+
+def _load_scan_recipes() -> list[dict]:
+    """Загрузить пользовательский список предустановок (или встроенный)."""
+    import json
+    defaults = _default_scan_recipes()
+    try:
+        path = _app_data_dir() / SCAN_PRESETS_FILE
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return defaults
+    items = data.get("presets") if isinstance(data, dict) else None
+    if not isinstance(items, list):
+        return defaults
+    result, seen = [], set()
+    for item in items:
+        recipe = _sanitize_recipe(item)
+        if recipe is None or recipe["id"] in seen:
+            continue
+        seen.add(recipe["id"])
+        result.append(recipe)
+    return result or defaults
+
+
+def _save_scan_recipes(recipes: list[dict]) -> bool:
+    import json
+    try:
+        path = _app_data_dir() / SCAN_PRESETS_FILE
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(
+            {"version": 1, "presets": recipes},
+            ensure_ascii=False, indent=2), encoding="utf-8")
+        return True
+    except Exception:
+        return False
 
 
 class TwainScanDialog:
@@ -943,7 +1074,7 @@ class TwainScanDialog:
 
     def __init__(self, root: tk.Tk, out_path, dpi: int = 300,
                  color: bool = True, preset: str = "A4",
-                 calibration: bool = True):
+                 calibration: bool = True, recipe_id: str | None = None):
         self.root = root
         self.out = Path(out_path)
         self.log_path = Path(str(self.out) + ".log")
@@ -967,6 +1098,11 @@ class TwainScanDialog:
         self._job_dpi = 300
         self._job_label = ""
         self._job_crop = None
+        self._job_started_at = None
+        self._timer_job = None
+        self._last_elapsed = None
+        self.recipes = _load_scan_recipes()
+        self._saved_recipe_id = recipe_id or ""
 
         self._dpi_choices = list(DPIS)
         dpi_label = f"{int(dpi)} dpi"
@@ -980,9 +1116,10 @@ class TwainScanDialog:
         self.dpi_var = tk.StringVar(value=dpi_label)
         self.preset_var = tk.StringVar(value=preset_title)
         self.calib_var = tk.BooleanVar(value=bool(calibration))
-        self.recipe_var = tk.StringVar(value=self._matching_recipe())
+        self.recipe_var = tk.StringVar(value=self._initial_recipe_name())
         self.status_var = tk.StringVar(value="Выберите параметры и нажмите «Сканировать».")
         self.preview_info_var = tk.StringVar(value="Предпросмотр ещё не выполнялся")
+        self.elapsed_var = tk.StringVar(value="Время сканирования: —")
 
         self._configure_root()
         self._build_styles()
@@ -1003,7 +1140,7 @@ class TwainScanDialog:
             self.root.iconbitmap(default=str(Path(__file__).with_name("icon.ico")))
         except Exception:
             pass
-        width, height = 960, 730
+        width, height = 960, 790
         try:
             sx = self.root.winfo_screenwidth()
             sy = self.root.winfo_screenheight()
@@ -1044,6 +1181,12 @@ class TwainScanDialog:
         style.map("Twain.TCheckbutton",
                   background=[("active", CARD)],
                   foreground=[("active", INK)])
+        style.configure("TwainLink.TButton", font=(FONT, 9),
+                        background=CARD, foreground=ACCENT,
+                        borderwidth=0, padding=(2, 0))
+        style.map("TwainLink.TButton",
+                  background=[("active", "#eef4ff"), ("disabled", CARD)],
+                  foreground=[("active", ACCENT_ACTIVE), ("disabled", "#a4b2c2")])
 
     def _build_ui(self):
         self.root.grid_columnconfigure(0, weight=1)
@@ -1090,10 +1233,22 @@ class TwainScanDialog:
             row += 1
             return cb
 
-        self.recipe_cb = add_combo(
-            "Предустановка", self.recipe_var,
-            [name for name, _mode, _fmt, _dpi in SCAN_RECIPES] + [CUSTOM_RECIPE],
-            command=self._on_recipe_changed)
+        recipe_head = tk.Frame(inner, bg=CARD)
+        recipe_head.grid(row=row, column=0, sticky="ew")
+        tk.Label(recipe_head, text="Предустановка", bg=CARD, fg=INK,
+                 font=(FONT, 10, "bold")).pack(side="left")
+        self.edit_recipe_btn = ttk.Button(
+            recipe_head, text="Редактировать…", command=self.edit_recipe,
+            style="TwainLink.TButton")
+        self.edit_recipe_btn.pack(side="right")
+        row += 1
+        self.recipe_cb = ttk.Combobox(
+            inner, textvariable=self.recipe_var,
+            values=[r["name"] for r in self.recipes] + [CUSTOM_RECIPE],
+            state="readonly", font=(FONT, 10))
+        self.recipe_cb.grid(row=row, column=0, sticky="ew", pady=(2, 5))
+        self.recipe_cb.bind("<<ComboboxSelected>>", self._on_recipe_changed)
+        row += 1
         self.mode_cb = add_combo("Режим", self.mode_var, MODES)
         self.preset_cb = add_combo("Формат сканирования", self.preset_var,
                                    [title for title, _code in PRESETS])
@@ -1134,6 +1289,11 @@ class TwainScanDialog:
         self.progress_bar = ttk.Progressbar(inner, mode="indeterminate",
                                             style="Twain.Horizontal.TProgressbar")
         self.progress_bar.grid(row=row, column=0, sticky="ew")
+        row += 1
+        self.elapsed_label = tk.Label(
+            inner, textvariable=self.elapsed_var, bg=CARD, fg=MUTED,
+            font=(FONT, 9, "bold"), anchor="w")
+        self.elapsed_label.grid(row=row, column=0, sticky="w", pady=(5, 0))
 
         right = tk.Frame(main, bg=CARD, highlightbackground=BORDER,
                          highlightthickness=1)
@@ -1162,37 +1322,64 @@ class TwainScanDialog:
             row=2, column=0, sticky="ew", padx=18, pady=(8, 4))
         tk.Label(right,
                  text="Предпросмотр — быстрое сканирование в пониженном разрешении "
-                      "(до 75 dpi). После предпросмотра можно задать рамку обрезки — "
+                      "(50 dpi, без калибровки). После предпросмотра можно задать рамку обрезки — "
                       "она применяется к финальному скану. Формат итогового документа "
                       "в PaperPort (PDF, JPEG и т.п.) задаётся профилем PaperPort.",
                  bg=CARD, fg="#8294a8", font=(FONT, 8), justify="left",
                  wraplength=560, anchor="w").grid(
             row=3, column=0, sticky="ew", padx=18, pady=(0, 10))
+        self._update_recipe_button()
 
     # ---------- предустановки ----------
+    def _initial_recipe_name(self):
+        current = (self.mode_var.get(), self.preset_var.get(), self.dpi_var.get())
+        if self._saved_recipe_id:
+            for recipe in self.recipes:
+                if (recipe["id"] == self._saved_recipe_id
+                        and (recipe["mode"], recipe["format"],
+                             recipe["dpi"]) == current):
+                    return recipe["name"]
+        return self._matching_recipe()
+
     def _matching_recipe(self):
         current = (self.mode_var.get(), self.preset_var.get(), self.dpi_var.get())
-        for name, mode, fmt, dpi in SCAN_RECIPES:
-            if (mode, fmt, dpi) == current:
-                return name
+        for recipe in self.recipes:
+            if (recipe["mode"], recipe["format"], recipe["dpi"]) == current:
+                return recipe["name"]
         return CUSTOM_RECIPE
 
     def _sync_recipe_from_fields(self):
         match = self._matching_recipe()
         if self.recipe_var.get() != match:
             self.recipe_var.set(match)
+            self._update_recipe_button()
+
+    def _update_recipe_button(self):
+        if not hasattr(self, "edit_recipe_btn"):
+            return
+        self.edit_recipe_btn.configure(
+            text="Создать…" if self.recipe_var.get() == CUSTOM_RECIPE
+            else "Редактировать…")
+
+    def _refresh_recipe_choices(self, select=None):
+        self.recipe_cb.configure(
+            values=[r["name"] for r in self.recipes] + [CUSTOM_RECIPE])
+        if select is not None:
+            self.recipe_var.set(select)
+        self._update_recipe_button()
 
     def _on_recipe_changed(self, _event=None):
         if self.busy:
             return
-        chosen = next((r for r in SCAN_RECIPES if r[0] == self.recipe_var.get()),
-                      None)
+        chosen = next((r for r in self.recipes
+                       if r["name"] == self.recipe_var.get()), None)
         if chosen is None:
+            self._update_recipe_button()
             return
-        _name, mode, fmt, dpi = chosen
-        self.mode_var.set(mode)
-        self.preset_var.set(fmt)
-        self.dpi_var.set(dpi)
+        self.mode_var.set(chosen["mode"])
+        self.preset_var.set(chosen["format"])
+        self.dpi_var.set(chosen["dpi"])
+        self._update_recipe_button()
         self._on_settings_changed()
 
     def _on_field_changed(self, _event=None):
@@ -1200,6 +1387,216 @@ class TwainScanDialog:
             return
         self._sync_recipe_from_fields()
         self._on_settings_changed()
+
+    def edit_recipe(self):
+        """Открыть редактор выбранной предустановки (или создать новую)."""
+        if self.busy:
+            return
+        existing = next((r for r in self.recipes
+                         if r["name"] == self.recipe_var.get()), None)
+        if existing is not None:
+            initial = dict(existing)
+        else:
+            _dpi, color, _preset, _calib = self._current_settings()
+            initial = {
+                "name": "",
+                "mode": MODES[0] if color else MODES[1],
+                "format": self.preset_var.get(),
+                "dpi": self.dpi_var.get(),
+            }
+        result = self._open_recipe_editor(existing, initial)
+        if result is None:
+            return
+        action, recipe = result
+        if action == "saved":
+            self._refresh_recipe_choices(select=recipe["name"])
+            self.mode_var.set(recipe["mode"])
+            self.preset_var.set(recipe["format"])
+            self.dpi_var.set(recipe["dpi"])
+            self._update_recipe_button()
+            self._on_settings_changed()
+        else:  # deleted / reset
+            self._refresh_recipe_choices()
+            self._sync_recipe_from_fields()
+            self._on_settings_changed()
+
+    def _open_recipe_editor(self, existing, initial):
+        """Модальное окно редактирования одной предустановки.
+
+        Возвращает (action, recipe) либо None при отмене; список
+        ``self.recipes`` и файл настроек обновляются при сохранении.
+        """
+        win = tk.Toplevel(self.root)
+        win.title("Предустановка — СвойСкан")
+        win.configure(bg=BG)
+        win.resizable(False, False)
+        win.transient(self.root)
+        try:
+            win.iconbitmap(default=str(Path(__file__).with_name("icon.ico")))
+        except Exception:
+            pass
+        result: dict = {"value": None}
+
+        name_var = tk.StringVar(value=initial.get("name", ""))
+        mode_var = tk.StringVar(value=initial.get("mode", MODES[0]))
+        format_var = tk.StringVar(value=initial.get("format", PRESETS[0][0]))
+        dpi_var = tk.StringVar(value=initial.get("dpi", DPIS[0]))
+
+        card = tk.Frame(win, bg=CARD, highlightbackground=BORDER,
+                        highlightthickness=1)
+        card.pack(fill="both", expand=True, padx=14, pady=14)
+        body = tk.Frame(card, bg=CARD)
+        body.pack(fill="both", expand=True, padx=20, pady=16)
+        tk.Label(body,
+                 text="Редактировать предустановку" if existing
+                 else "Новая предустановка",
+                 bg=CARD, fg=INK, font=(FONT, 15, "bold")).pack(anchor="w")
+        tk.Label(body, text="Название и параметры сохранятся в списке предустановок.",
+                 bg=CARD, fg=MUTED, font=(FONT, 9)).pack(anchor="w", pady=(2, 12))
+
+        form = tk.Frame(body, bg=CARD)
+        form.pack(fill="x")
+        form.grid_columnconfigure(0, weight=1)
+        form_row = 0
+        tk.Label(form, text="Название", bg=CARD, fg=INK,
+                 font=(FONT, 10, "bold")).grid(row=form_row, column=0, sticky="w")
+        form_row += 1
+        name_entry = ttk.Entry(form, textvariable=name_var, font=(FONT, 10))
+        name_entry.grid(row=form_row, column=0, sticky="ew", pady=(2, 8))
+        form_row += 1
+
+        def add_editor_combo(caption, variable, values):
+            nonlocal form_row
+            tk.Label(form, text=caption, bg=CARD, fg=INK,
+                     font=(FONT, 10, "bold")).grid(row=form_row, column=0,
+                                                    sticky="w")
+            form_row += 1
+            cb = ttk.Combobox(form, textvariable=variable, values=values,
+                              state="readonly", font=(FONT, 10))
+            cb.grid(row=form_row, column=0, sticky="ew", pady=(2, 8))
+            form_row += 1
+            return cb
+
+        add_editor_combo("Режим", mode_var, MODES)
+        add_editor_combo("Формат сканирования", format_var,
+                         [title for title, _code in PRESETS])
+        add_editor_combo("Разрешение", dpi_var, DPIS)
+        tk.Label(body,
+                 text="Калибровка по белому/чёрному остаётся отдельной настройкой\n"
+                      "в главном окне и не входит в предустановку.",
+                 bg=CARD, fg=MUTED, font=(FONT, 8), justify="left").pack(
+            anchor="w", pady=(2, 0))
+
+        btn_row = tk.Frame(body, bg=CARD)
+        btn_row.pack(fill="x", side="bottom", pady=(14, 0))
+        left_btns = tk.Frame(btn_row, bg=CARD)
+        left_btns.pack(side="left")
+        right_btns = tk.Frame(btn_row, bg=CARD)
+        right_btns.pack(side="right")
+
+        def show_error(title, text):
+            messagebox.showwarning(title, text, parent=win)
+
+        def do_save():
+            name = name_var.get().strip()
+            if not name:
+                show_error("Не указано название",
+                           "Введите название предустановки.")
+                name_entry.focus_set()
+                return
+            if len(name) > 80:
+                show_error("Слишком длинное название",
+                           "Название должно быть не длиннее 80 символов.")
+                return
+            duplicate = next((
+                r for r in self.recipes
+                if r["name"].casefold() == name.casefold()
+                and (existing is None or r["id"] != existing["id"])), None)
+            if duplicate is not None:
+                show_error("Имя уже занято",
+                           f"Предустановка «{duplicate['name']}» уже есть.\n"
+                           "Укажите другое название.")
+                name_entry.focus_set()
+                return
+            data = {"name": name, "mode": mode_var.get(),
+                    "format": format_var.get(), "dpi": dpi_var.get()}
+            if existing is None:
+                recipe = dict(data, id="custom-" + uuid.uuid4().hex[:8])
+                new_recipes = self.recipes + [recipe]
+            else:
+                recipe = dict(existing, **data)
+                new_recipes = [recipe if r["id"] == existing["id"] else r
+                               for r in self.recipes]
+            if not _save_scan_recipes(new_recipes):
+                messagebox.showerror(
+                    "Не удалось сохранить",
+                    "Проверьте доступ к папке настроек:\n"
+                    f"{_app_data_dir()}", parent=win)
+                return
+            self.recipes = new_recipes
+            result["value"] = ("saved", recipe)
+            win.destroy()
+
+        def do_delete():
+            if existing is None:
+                return
+            if len(self.recipes) <= 1:
+                show_error("Нельзя удалить",
+                           "Должна остаться хотя бы одна предустановка.")
+                return
+            if not messagebox.askyesno(
+                    "Удалить предустановку?",
+                    f"Удалить «{existing['name']}» из списка?", parent=win):
+                return
+            new_recipes = [r for r in self.recipes if r["id"] != existing["id"]]
+            if not _save_scan_recipes(new_recipes):
+                messagebox.showerror(
+                    "Не удалось сохранить",
+                    f"Проверьте доступ к папке настроек:\n{_app_data_dir()}",
+                    parent=win)
+                return
+            self.recipes = new_recipes
+            result["value"] = ("deleted", None)
+            win.destroy()
+
+        def do_reset():
+            if not messagebox.askyesno(
+                    "Сбросить предустановки?",
+                    "Вернуть стандартный список? Все изменения и добавленные\n"
+                    "вами предустановки будут удалены.", parent=win):
+                return
+            new_recipes = _default_scan_recipes()
+            if not _save_scan_recipes(new_recipes):
+                messagebox.showerror(
+                    "Не удалось сохранить",
+                    f"Проверьте доступ к папке настроек:\n{_app_data_dir()}",
+                    parent=win)
+                return
+            self.recipes = new_recipes
+            result["value"] = ("reset", None)
+            win.destroy()
+
+        if existing is not None:
+            ttk.Button(left_btns, text="Удалить", command=do_delete,
+                       style="TwainQuiet.TButton").pack(side="left", padx=(0, 6))
+        ttk.Button(left_btns, text="Сбросить все…", command=do_reset,
+                   style="TwainQuiet.TButton").pack(side="left")
+        ttk.Button(right_btns, text="Сохранить" if existing else "Создать",
+                   command=do_save, style="TwainAccent.TButton").pack(side="right")
+        ttk.Button(right_btns, text="Отмена", command=win.destroy,
+                   style="TwainQuiet.TButton").pack(side="right", padx=(0, 6))
+
+        win.protocol("WM_DELETE_WINDOW", win.destroy)
+        win.bind("<Escape>", lambda _e: win.destroy())
+        win.update_idletasks()
+        width, height = 540, 540
+        x = self.root.winfo_rootx() + max(0, (self.root.winfo_width() - width) // 2)
+        y = self.root.winfo_rooty() + max(0, (self.root.winfo_height() - height) // 2)
+        win.geometry(f"{width}x{height}+{x}+{y}")
+        win.grab_set()
+        name_entry.focus_set()
+        win.wait_window()
+        return result["value"]
 
     # ---------- предпросмотр ----------
     def _settings_sig(self):
@@ -1382,8 +1779,13 @@ class TwainScanDialog:
         cw = max(1, int(round(x1 - x0)))
         ch = max(1, int(round(y1 - y0)))
         w, h = self.preview_image.size
+        _dpi, _color, preset, _calib = self._current_settings()
+        area = preset_request(preset, dpi=50, color=False)
+        mm_w = cw / w * area.xs
+        mm_h = ch / h * area.ys
         self.preview_info_var.set(
-            f"Рамка: {cw} × {ch} px из {w} × {h}  ·  применится к скану")
+            f"Рамка: {cw} × {ch} px из {w} × {h}  ·  "
+            f"≈ {mm_w:.0f} × {mm_h:.0f} мм  ·  только эта область")
 
     def enter_crop_mode(self):
         if self.preview_image is None or self.busy:
@@ -1559,6 +1961,7 @@ class TwainScanDialog:
         state = "disabled" if busy else "readonly"
         for cb in (self.recipe_cb, self.mode_cb, self.preset_cb, self.dpi_cb):
             cb.configure(state=state)
+        self.edit_recipe_btn.configure(state="disabled" if busy else "normal")
         self.calib_chk.configure(state="disabled" if busy else "normal")
         self.preview_btn.configure(state="disabled" if busy else "normal")
         self.scan_btn.configure(state="disabled" if busy else "normal")
@@ -1579,7 +1982,10 @@ class TwainScanDialog:
 
     def _save_settings(self):
         dpi, color, preset, calibration = self._current_settings()
-        _save_twain_settings(dpi, color, preset, calibration)
+        recipe = next((r for r in self.recipes
+                       if r["name"] == self.recipe_var.get()), None)
+        _save_twain_settings(dpi, color, preset, calibration,
+                             recipe["id"] if recipe else "")
 
     def _close_engine(self):
         engine = self.engine
@@ -1602,11 +2008,40 @@ class TwainScanDialog:
             pass
 
     # ---------- запуск предпросмотра / скана ----------
+    def _tick_elapsed(self):
+        self._timer_job = None
+        if not self.busy or self._job_started_at is None or self._shutting_down:
+            return
+        elapsed = time.monotonic() - self._job_started_at
+        prefix = "Предпросмотр" if self._job_kind == "preview" else "Сканирование"
+        self.elapsed_var.set(f"{prefix}: {_format_duration(elapsed)}")
+        self._timer_job = self.root.after(250, self._tick_elapsed)
+
+    def _stop_timer(self, prefix, success=False):
+        if self._timer_job is not None:
+            try:
+                self.root.after_cancel(self._timer_job)
+            except Exception:
+                pass
+            self._timer_job = None
+        if self._job_started_at is None:
+            return 0.0
+        elapsed = time.monotonic() - self._job_started_at
+        self._last_elapsed = elapsed
+        self.elapsed_var.set(f"{prefix}: {_format_duration(elapsed)}")
+        try:
+            self.elapsed_label.configure(fg="#1a7f37" if success else MUTED)
+        except tk.TclError:
+            pass
+        return elapsed
+
     def start_preview(self):
         if self.busy:
             return
         dpi, color, preset, calibration = self._current_settings()
-        self._start_job("preview", min(dpi, 75), color, preset, calibration)
+        # Быстрый предпросмотр: 50 dpi и без калибровки; калибровка
+        # выполняется только для финального скана.
+        self._start_job("preview", min(dpi, 50), color, preset, calibration)
 
     def start_scan(self):
         if self.busy:
@@ -1621,6 +2056,20 @@ class TwainScanDialog:
         self._job_kind = kind
         self._job_dpi = scan_dpi
         self._job_label = self.preset_var.get()
+        self._job_started_at = time.monotonic()
+        self._last_elapsed = None
+        if self._timer_job is not None:
+            try:
+                self.root.after_cancel(self._timer_job)
+            except Exception:
+                pass
+            self._timer_job = None
+        prefix = "Предпросмотр" if kind == "preview" else "Сканирование"
+        self.elapsed_var.set(f"{prefix}: 00:00")
+        self.elapsed_label.configure(fg=ACCENT)
+        self._timer_job = self.root.after(250, self._tick_elapsed)
+
+        do_calibration = bool(calibration) and kind == "scan"
         crop = None
         if (kind == "scan" and self.crop_mode and self.crop_box is not None
                 and self.preview_image is not None
@@ -1631,6 +2080,28 @@ class TwainScanDialog:
                 crop = {"box": (float(x0), float(y0), float(x1), float(y1)),
                         "preview_size": (pw, ph)}
         self._job_crop = crop
+        request = preset_request(preset, dpi=scan_dpi, color=color)
+        post_crop = None
+        region_note = ""
+        if crop is not None:
+            bx0, by0, bx1, by1 = crop["box"]
+            pw, ph = crop["preview_size"]
+            # Финальный скан сразу только по области рамки (а не весь формат
+            # с последующей обрезкой) — это заметно быстрее.
+            xs_mm = (bx1 - bx0) / pw * request.xs
+            ys_mm = (by1 - by0) / ph * request.ys
+            x0_mm = request.x0 + bx0 / pw * request.xs
+            y0_mm = request.y0 + by0 / ph * request.ys
+            if xs_mm >= 1.0 and ys_mm >= 1.0:
+                request = ms.ScanRequest(
+                    x0=x0_mm, y0=y0_mm, xs=xs_mm, ys=ys_mm,
+                    xdpi=scan_dpi, ydpi=scan_dpi, depth=8, color=color,
+                    mbs=False, mds=True, mas=False, lamp=True,
+                    backtrack=False)
+                region_note = (f" region=({x0_mm:.1f},{y0_mm:.1f})mm "
+                               f"{xs_mm:.1f}x{ys_mm:.1f}mm")
+            else:
+                post_crop = crop
         self._set_busy_ui(True)
         self._set_status("Подготовка сканера…")
         self.progress_bar.start(14)
@@ -1639,14 +2110,16 @@ class TwainScanDialog:
         if crop is not None:
             bx0, by0, bx1, by1 = crop["box"]
             crop_log = (f" crop=({bx0:.0f},{by0:.0f})-({bx1:.0f},{by1:.0f})"
-                        f" preview={crop['preview_size']}")
+                        f" preview={crop['preview_size']}{region_note}")
         self._log(f"start {kind}: out={self.out} dpi={scan_dpi} color={color} "
-                  f"preset={preset} calibration={calibration}{crop_log}")
-        request = preset_request(preset, dpi=scan_dpi, color=color)
+                  f"preset={preset} calibration={do_calibration}{crop_log}")
         threading.Thread(target=self._worker,
-                         args=(kind, request, calibration, crop), daemon=True).start()
+                         args=(kind, request, do_calibration, post_crop),
+                         daemon=True).start()
 
     def _worker(self, kind, request, do_calibration, crop=None):
+        started = time.monotonic()
+
         def report(text):
             self._log(text)
             self.events.put(("status", text))
@@ -1681,10 +2154,11 @@ class TwainScanDialog:
                 pil.save(self.out, format="BMP",
                          dpi=(request.xdpi, request.xdpi))
                 self._log(f"done: {pil.width}x{pil.height} {pil.mode} "
-                          f"bytes={self.out.stat().st_size}")
+                          f"bytes={self.out.stat().st_size} "
+                          f"elapsed={time.monotonic() - started:.1f}s")
             self.events.put(("result", kind, image, request.xdpi))
         except ScanCancelled:
-            self._log("cancelled by user")
+            self._log(f"cancelled by user after {time.monotonic() - started:.1f}s")
             self.events.put(("cancelled", kind))
         except Exception as exc:
             detail = traceback.format_exc()
@@ -1711,30 +2185,43 @@ class TwainScanDialog:
                     job, image, used_dpi = msg[1], msg[2], msg[3]
                     self.progress_bar.stop()
                     if job == "preview":
+                        elapsed = self._stop_timer("Предпросмотр", success=True)
                         self.busy = False
                         self._show_preview(image, used_dpi)
                         self._set_busy_ui(False)
                         self._set_status(
-                            "Предпросмотр готов. Можно задать рамку или "
-                            "нажать «Сканировать».")
+                            f"Предпросмотр готов за {_format_duration(elapsed)}. "
+                            "Можно задать рамку или нажать «Сканировать».")
                     else:
-                        self._set_status("Готово. Передаю изображение в PaperPort…",
-                                         "#1a7f37")
+                        elapsed = self._stop_timer("Сканирование", success=True)
+                        self._set_status(
+                            f"Готово за {_format_duration(elapsed)}. "
+                            "Передаю изображение в PaperPort…", "#1a7f37")
                         self.cancel_btn.configure(state="disabled")
-                        self.root.after(200, self._finish_success)
+                        self.root.after(600, self._finish_success)
                         return
                 elif kind == "cancelled":
+                    job = msg[1]
                     self.busy = False
                     self.progress_bar.stop()
+                    elapsed = self._stop_timer(
+                        "Предпросмотр" if job == "preview" else "Сканирование",
+                        success=False)
+                    self._log(f"cancelled after {elapsed:.1f}s")
                     if self._close_when_stopped:
                         self.result_code = 5
                         self._shutdown()
                         return
                     self._set_busy_ui(False)
-                    self._set_status("Действие отменено.")
+                    self._set_status(
+                        f"Действие отменено ({_format_duration(elapsed)}).")
                 elif kind == "error":
+                    job = msg[1]
                     self.busy = False
                     self.progress_bar.stop()
+                    self._stop_timer(
+                        "Предпросмотр" if job == "preview" else "Сканирование",
+                        success=False)
                     self._set_busy_ui(False)
                     self._set_status("Ошибка сканирования.", "#b42318")
                     messagebox.showerror(
@@ -1824,6 +2311,8 @@ def twain_scan_cli(argv) -> int:
         initial_calibration = saved["calibration"]
     if saved.get("preset") in {code for _title, code in PRESETS}:
         initial_preset = saved["preset"]
+    initial_recipe_id = saved.get("recipe_id") if isinstance(
+        saved.get("recipe_id"), str) else None
 
     try:
         root = tk.Tk()
@@ -1834,7 +2323,8 @@ def twain_scan_cli(argv) -> int:
                                           initial_preset, initial_calibration)
     dialog = TwainScanDialog(root, out_path, dpi=initial_dpi,
                              color=initial_color, preset=initial_preset,
-                             calibration=initial_calibration)
+                             calibration=initial_calibration,
+                             recipe_id=initial_recipe_id)
     return dialog.run()
 
 
