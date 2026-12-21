@@ -1256,7 +1256,7 @@ class TwainScanDialog:
 
         self.calib_chk = ttk.Checkbutton(
             inner, text="Калибровка по белому/чёрному",
-            variable=self.calib_var, command=self._on_settings_changed,
+            variable=self.calib_var, command=self._on_calibration_changed,
             style="Twain.TCheckbutton")
         self.calib_chk.grid(row=row, column=0, sticky="w")
         row += 1
@@ -1381,12 +1381,20 @@ class TwainScanDialog:
         self.dpi_var.set(chosen["dpi"])
         self._update_recipe_button()
         self._on_settings_changed()
+        self._save_settings()
 
     def _on_field_changed(self, _event=None):
         if self.busy:
             return
         self._sync_recipe_from_fields()
         self._on_settings_changed()
+        self._save_settings()
+
+    def _on_calibration_changed(self, _event=None):
+        if self.busy:
+            return
+        self._on_settings_changed()
+        self._save_settings()
 
     def edit_recipe(self):
         """Открыть редактор выбранной предустановки (или создать новую)."""
@@ -1415,10 +1423,12 @@ class TwainScanDialog:
             self.dpi_var.set(recipe["dpi"])
             self._update_recipe_button()
             self._on_settings_changed()
+            self._save_settings()
         else:  # deleted / reset
             self._refresh_recipe_choices()
             self._sync_recipe_from_fields()
             self._on_settings_changed()
+            self._save_settings()
 
     def _open_recipe_editor(self, existing, initial):
         """Модальное окно редактирования одной предустановки.
