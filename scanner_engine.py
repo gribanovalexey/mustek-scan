@@ -407,11 +407,37 @@ class ScanEngine:
         return out
 
 
+OUTPUT_SIZES_MM = {
+    "A4": (210.0, 297.0),
+    "A3": (297.0, 420.0),
+    "full": (297.0, 433.0),
+}
+
+# A4 сканируется повёрнутым на 90°: по стеклу каретка проходит 210 мм вместо
+# 297 мм (на ~30 % меньше строк), а готовое изображение поворачивается обратно
+# в портрет.  A3 и вся область не помещаются на стекло в альбомной ориентации.
+ROTATED_SCAN_PRESETS = {"A4"}
+
+
+def preset_rotated(preset: str) -> bool:
+    return preset in ROTATED_SCAN_PRESETS
+
+
+def preset_output_size(preset: str) -> tuple[float, float]:
+    """Размер итогового документа в мм (портрет A4 — 210 × 297)."""
+    return OUTPUT_SIZES_MM.get(preset, OUTPUT_SIZES_MM["A4"])
+
+
 def preset_request(preset: str, dpi: int = 300, color: bool = True) -> ms.ScanRequest:
-    """Запрос с координатами из верхнего левого угла стекла."""
-    sizes = {"A4": (210.0, 297.0), "A3": (297.0, 420.0),
-             "full": (297.0, 433.0)}
-    w, h = sizes.get(preset, sizes["A4"])
+    """Запрос с координатами из верхнего левого угла стекла.
+
+    Для A4 область на стекле — 297 × 210 мм (лист кладётся боком), чтобы
+    каретка проходила короткое расстояние. Вызывающий код поворачивает
+    результат обратно в портрет (preset_rotated()).
+    """
+    w, h = preset_output_size(preset)
+    if preset_rotated(preset):
+        w, h = h, w
     return ms.ScanRequest(x0=0.0, y0=0.0, xs=w, ys=h, xdpi=dpi, ydpi=dpi,
                           depth=8, color=color, mbs=False, mds=True,
                           mas=False, lamp=True, backtrack=False)

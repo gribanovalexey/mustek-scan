@@ -16,13 +16,15 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 
+import numpy as np
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 from PIL import Image, ImageTk
 
 import mustek_scanner as ms
-from scanner_engine import ScanCancelled, ScanEngine, preset_request
+from scanner_engine import (ScanCancelled, ScanEngine, preset_output_size,
+                            preset_request, preset_rotated)
 
 
 APP_NAME = "СвойСкан"
@@ -261,6 +263,14 @@ class ScanApp:
                                       values=[p[0] for p in PRESETS],
                                       state="readonly", font=(FONT, 10))
         self.preset_cb.grid(row=row, column=0, sticky="ew", pady=(4, 14))
+        row += 1
+        tk.Label(inner,
+                 text="A4 сканируется боком (297 × 210): лист положите верхом "
+                      "к левому краю — скан быстрее, результат повернётся "
+                      "в портрет автоматически.",
+                 bg=CARD, fg=MUTED, font=(FONT, 8), justify="left",
+                 wraplength=250).grid(row=row, column=0, sticky="w",
+                                      pady=(0, 12))
         row += 1
 
         self.calib_chk = ttk.Checkbutton(
@@ -742,6 +752,9 @@ class ScanApp:
             return
         if self.crop_mode:
             self.cancel_crop_mode()
+        preset = next((code for title, code in PRESETS
+                       if title == self.preset_var.get()), "A4")
+        rotate = preset_rotated(preset)
         request = self._selected_settings()
         self.scanning = True
         if self._scan_timer_job is not None:
@@ -781,8 +794,13 @@ class ScanApp:
                     progress=lambda s: self.events.put(("status", s)),
                     should_cancel=cancel_event.is_set,
                 )
+                if rotate:
+                    # A4 на стекле лежал боком (297 × 210); возвращаем портрет.
+                    image = np.ascontiguousarray(np.rot90(image, k=-1))
+                info_w, info_h = (request.ys, request.xs) if rotate else (
+                    request.xs, request.ys)
                 self.events.put(("image", image, request.xdpi,
-                                 request.color, request.xs, request.ys))
+                                 request.color, info_w, info_h))
             except ScanCancelled:
                 self.events.put(("cancelled",))
             except Exception as exc:
@@ -1220,54 +1238,54 @@ class TwainScanDialog:
         inner.grid_columnconfigure(0, weight=1)
 
         row = 0
-        tk.Label(inner, text="Параметры скана", bg=CARD, fg=INK,
-                 font=(FONT, 15, "bold")).grid(row=row, column=0, sticky="w")
-        row += 1
-
-        def add_combo(caption, variable, values, command=None):
-            nonlocal row
-            tk.Label(inner, text=caption, bg=CARD, fg=INK,
-                     font=(FONT, 10, "bold")).grid(row=row, column=0, sticky="w")
-            row += 1
-            cb = ttk.Combobox(inner, textvariable=variable, values=values,
-                              state="readonly", font=(FONT, 10))
-            cb.grid(row=row, column=0, sticky="ew", pady=(2, 5))
-            cb.bind("<<ComboboxSelected>>", command or self._on_field_changed)
-            row += 1
-            return cb
-
         recipe_head = tk.Frame(inner, bg=CARD)
         recipe_head.grid(row=row, column=0, sticky="ew")
-        tk.Label(recipe_head, text="Предустановка", bg=CARD, fg=INK,
-                 font=(FONT, 10, "bold")).pack(side="left")
-        self.edit_recipe_btn = ttk.Button(
-            recipe_head, text="Редактировать…", command=self.edit_recipe,
-            style="TwainLink.TButton")
-        self.edit_recipe_btn.pack(side="right")
+        tk.Label(recipe_head, text="Режимы сканирования", bg=CARD, fg=INK,
+                 font=(FONT, 13, "bold")).pack(side="left")
         row += 1
+        self.edit_recipe_btn = ttk.Button(
+            inner, text="Изменить…", command=self.edit_recipe,
+            style="TwainLink.TButton")
+        self.edit_recipe_btn.grid(row=row, column=0, sticky="e",
+                                  pady=(0, 2))
+        row += 1
+        self.recipe_radios_frame = tk.Frame(inner, bg=CARD)
+        self.recipe_radios_frame.grid(row=row, column=0, sticky="ew",
+                                      pady=(1, 2))
+        row += 1
+
+        # Поля ниже скрыты из интерфейса: режим выбирается радиокнопками.
+        # Они остаются для логики предустановок, редактора и автотестов.
         self.recipe_cb = ttk.Combobox(
             inner, textvariable=self.recipe_var,
             values=[r["name"] for r in self.recipes] + [CUSTOM_RECIPE],
             state="readonly", font=(FONT, 10))
-        self.recipe_cb.grid(row=row, column=0, sticky="ew", pady=(2, 5))
         self.recipe_cb.bind("<<ComboboxSelected>>", self._on_recipe_changed)
-        row += 1
-        self.mode_cb = add_combo("Режим", self.mode_var, MODES)
-        self.preset_cb = add_combo("Формат сканирования", self.preset_var,
-                                   [title for title, _code in PRESETS])
-        self.dpi_cb = add_combo("Разрешение", self.dpi_var, self._dpi_choices)
-
+        self.mode_cb = ttk.Combobox(inner, textvariable=self.mode_var,
+                                    values=MODES, state="readonly",
+                                    font=(FONT, 10))
+        self.preset_cb = ttk.Combobox(inner, textvariable=self.preset_var,
+                                      values=[title for title, _code in PRESETS],
+                                      state="readonly", font=(FONT, 10))
+        self.dpi_cb = ttk.Combobox(inner, textvariable=self.dpi_var,
+                                   values=self._dpi_choices, state="readonly",
+                                   font=(FONT, 10))
         self.calib_chk = ttk.Checkbutton(
             inner, text="Калибровка по белому/чёрному",
             variable=self.calib_var, command=self._on_calibration_changed,
             style="Twain.TCheckbutton")
-        self.calib_chk.grid(row=row, column=0, sticky="w")
+        self._rebuild_recipe_radios()
+
+        self.a4_hint = tk.Label(
+            inner,
+            text="A4 сканируется боком (297 × 210 мм): положите лист верхом "
+                 "к левому краю стекла — результат автоматически повернётся "
+                 "в портрет.",
+            bg=CARD, fg=MUTED, font=(FONT, 8), wraplength=286,
+            justify="left")
+        self.a4_hint.grid(row=row, column=0, sticky="w", pady=(0, 7))
         row += 1
-        tk.Label(inner, text="Убирает полосы; ~10 сек.",
-                 bg=CARD, fg=MUTED, font=(FONT, 9), wraplength=286,
-                 justify="left").grid(
-            row=row, column=0, sticky="w", pady=(0, 9))
-        row += 1
+        self._update_a4_hint()
 
         self.preview_btn = ttk.Button(inner, text="Предпросмотр",
                                       command=self.start_preview,
@@ -1296,7 +1314,7 @@ class TwainScanDialog:
         self.elapsed_label = tk.Label(
             inner, textvariable=self.elapsed_var, bg=CARD, fg=MUTED,
             font=(FONT, 9, "bold"), anchor="w")
-        self.elapsed_label.grid(row=row, column=0, sticky="w", pady=(5, 0))
+        # Время показываем прямо на кнопке действия; отдельная строка скрыта.
 
         right = tk.Frame(main, bg=CARD, highlightbackground=BORDER,
                          highlightthickness=1)
@@ -1325,8 +1343,9 @@ class TwainScanDialog:
             row=2, column=0, sticky="ew", padx=18, pady=(8, 4))
         tk.Label(right,
                  text="Предпросмотр — быстрое сканирование в пониженном разрешении "
-                      "(50 dpi, без калибровки). После предпросмотра можно задать рамку обрезки — "
-                      "она применяется к финальному скану. Формат итогового документа "
+                      "(50 dpi, без калибровки). После предпросмотра рамка обрезки "
+                      "показывается сразу — её можно изменить; она применяется к финальному скану. "
+                      "Формат итогового документа "
                       "в PaperPort (PDF, JPEG и т.п.) задаётся профилем PaperPort.",
                  bg=CARD, fg="#8294a8", font=(FONT, 8), justify="left",
                  wraplength=560, anchor="w").grid(
@@ -1356,19 +1375,53 @@ class TwainScanDialog:
         if self.recipe_var.get() != match:
             self.recipe_var.set(match)
             self._update_recipe_button()
+        self._update_a4_hint()
+
+    def _rebuild_recipe_radios(self):
+        frame = getattr(self, "recipe_radios_frame", None)
+        if frame is None:
+            return
+        for child in frame.winfo_children():
+            child.destroy()
+        names = [r["name"] for r in self.recipes] + [CUSTOM_RECIPE]
+        current = self.recipe_var.get()
+        if current and current not in names:
+            names.append(current)
+        self.recipe_radios = {}
+        for name in names:
+            rb = tk.Radiobutton(
+                frame, text=name, variable=self.recipe_var, value=name,
+                command=self._on_recipe_changed, bg=CARD, fg=INK,
+                activebackground="#eef4ff", activeforeground=INK,
+                selectcolor="#dcebff", highlightthickness=0, bd=0,
+                anchor="w", justify="left", wraplength=245,
+                font=(FONT, 10), padx=2, pady=1)
+            rb.pack(anchor="w", fill="x")
+            self.recipe_radios[name] = rb
+        self._update_a4_hint()
+
+    def _update_a4_hint(self):
+        label = getattr(self, "a4_hint", None)
+        if label is None:
+            return
+        if self.preset_var.get() == PRESETS[0][0]:
+            label.grid()
+        else:
+            label.grid_remove()
 
     def _update_recipe_button(self):
         if not hasattr(self, "edit_recipe_btn"):
             return
         self.edit_recipe_btn.configure(
             text="Создать…" if self.recipe_var.get() == CUSTOM_RECIPE
-            else "Редактировать…")
+            else "Изменить…")
 
     def _refresh_recipe_choices(self, select=None):
         self.recipe_cb.configure(
             values=[r["name"] for r in self.recipes] + [CUSTOM_RECIPE])
         if select is not None:
             self.recipe_var.set(select)
+        self._rebuild_recipe_radios()
         self._update_recipe_button()
 
     def _on_recipe_changed(self, _event=None):
@@ -1378,11 +1431,13 @@ class TwainScanDialog:
                        if r["name"] == self.recipe_var.get()), None)
         if chosen is None:
             self._update_recipe_button()
+            self._update_a4_hint()
             return
         self.mode_var.set(chosen["mode"])
         self.preset_var.set(chosen["format"])
         self.dpi_var.set(chosen["dpi"])
         self._update_recipe_button()
+        self._update_a4_hint()
         self._on_settings_changed()
         self._save_settings()
 
@@ -1390,6 +1445,7 @@ class TwainScanDialog:
         if self.busy:
             return
         self._sync_recipe_from_fields()
+        self._update_a4_hint()
         self._on_settings_changed()
         self._save_settings()
 
@@ -1425,6 +1481,7 @@ class TwainScanDialog:
             self.preset_var.set(recipe["format"])
             self.dpi_var.set(recipe["dpi"])
             self._update_recipe_button()
+            self._update_a4_hint()
             self._on_settings_changed()
             self._save_settings()
         else:  # deleted / reset
@@ -1495,8 +1552,8 @@ class TwainScanDialog:
                          [title for title, _code in PRESETS])
         add_editor_combo("Разрешение", dpi_var, DPIS)
         tk.Label(body,
-                 text="Калибровка по белому/чёрному остаётся отдельной настройкой\n"
-                      "в главном окне и не входит в предустановку.",
+                 text="Калибровка по белому/чёрному выполняется отдельно\n"
+                      "и в предустановку не входит.",
                  bg=CARD, fg=MUTED, font=(FONT, 8), justify="left").pack(
             anchor="w", pady=(2, 0))
 
@@ -1673,6 +1730,11 @@ class TwainScanDialog:
         self.preview_image = None
         self._preview_geom = None
         self._reset_crop()
+        if not self.busy and hasattr(self, "preview_btn"):
+            try:
+                self.preview_btn.configure(text="Предпросмотр")
+            except tk.TclError:
+                pass
         self._draw_preview_placeholder(
             "Здесь появится предпросмотр",
             "Выберите режим и формат, затем нажмите «Предпросмотр»")
@@ -1723,6 +1785,9 @@ class TwainScanDialog:
             self.crop_btn.configure(text="Рамка обрезки", state="normal")
         except tk.TclError:
             pass
+        # Рамка обрезки показывается сразу после предпросмотра: пользователю
+        # не нужно нажимать отдельную кнопку, чтобы увидеть и подвинуть её.
+        self.enter_crop_mode()
 
     def _on_settings_changed(self, _event=None):
         if self.busy:
@@ -1793,12 +1858,14 @@ class TwainScanDialog:
         ch = max(1, int(round(y1 - y0)))
         w, h = self.preview_image.size
         _dpi, _color, preset, _calib = self._current_settings()
-        area = preset_request(preset, dpi=50, color=False)
-        mm_w = cw / w * area.xs
-        mm_h = ch / h * area.ys
+        out_w, out_h = preset_output_size(preset)
+        mm_w = cw / w * out_w
+        mm_h = ch / h * out_h
+        depth = "цветной" if self.mode_var.get() == MODES[0] else "оттенки серого"
         self.preview_info_var.set(
             f"Рамка: {cw} × {ch} px из {w} × {h}  ·  "
-            f"≈ {mm_w:.0f} × {mm_h:.0f} мм  ·  только эта область")
+            f"≈ {mm_w:.0f} × {mm_h:.0f} мм  ·  {self.preview_used_dpi} dpi  ·  "
+            f"{depth}")
 
     def enter_crop_mode(self):
         if self.preview_image is None or self.busy:
@@ -1974,6 +2041,8 @@ class TwainScanDialog:
         state = "disabled" if busy else "readonly"
         for cb in (self.recipe_cb, self.mode_cb, self.preset_cb, self.dpi_cb):
             cb.configure(state=state)
+        for rb in getattr(self, "recipe_radios", {}).values():
+            rb.configure(state="disabled" if busy else "normal")
         self.edit_recipe_btn.configure(state="disabled" if busy else "normal")
         self.calib_chk.configure(state="disabled" if busy else "normal")
         self.preview_btn.configure(state="disabled" if busy else "normal")
@@ -2030,6 +2099,11 @@ class TwainScanDialog:
         elapsed = time.monotonic() - self._job_started_at
         prefix = "Предпросмотр" if self._job_kind == "preview" else "Сканирование"
         self.elapsed_var.set(f"{prefix}: {_format_duration(elapsed)}")
+        btn = self.preview_btn if self._job_kind == "preview" else self.scan_btn
+        try:
+            btn.configure(text=f"{prefix}: {_format_duration(elapsed)}")
+        except tk.TclError:
+            pass
         self._timer_job = self.root.after(250, self._tick_elapsed)
 
     def _stop_timer(self, prefix, success=False):
@@ -2044,6 +2118,11 @@ class TwainScanDialog:
         elapsed = time.monotonic() - self._job_started_at
         self._last_elapsed = elapsed
         self.elapsed_var.set(f"{prefix}: {_format_duration(elapsed)}")
+        btn = self.preview_btn if prefix == "Предпросмотр" else self.scan_btn
+        try:
+            btn.configure(text=f"{prefix}: {_format_duration(elapsed)}")
+        except tk.TclError:
+            pass
         try:
             self.elapsed_label.configure(fg="#1a7f37" if success else MUTED)
         except tk.TclError:
@@ -2085,7 +2164,13 @@ class TwainScanDialog:
                 pass
             self._timer_job = None
         prefix = "Предпросмотр" if kind == "preview" else "Сканирование"
+        self.preview_btn.configure(text="Предпросмотр")
+        self.scan_btn.configure(text="Сканировать в PaperPort")
         self.elapsed_var.set(f"{prefix}: 00:00")
+        if kind == "preview":
+            self.preview_btn.configure(text="Предпросмотр: 00:00")
+        else:
+            self.scan_btn.configure(text="Сканирование: 00:00")
         self.elapsed_label.configure(fg=ACCENT)
         self._timer_job = self.root.after(250, self._tick_elapsed)
 
@@ -2101,6 +2186,7 @@ class TwainScanDialog:
                         "preview_size": (pw, ph)}
         self._job_crop = crop
         request = preset_request(preset, dpi=scan_dpi, color=color)
+        rotate_output = preset_rotated(preset)
         post_crop = None
         region_note = ""
         if crop is not None:
@@ -2108,10 +2194,19 @@ class TwainScanDialog:
             pw, ph = crop["preview_size"]
             # Финальный скан сразу только по области рамки (а не весь формат
             # с последующей обрезкой) — это заметно быстрее.
-            xs_mm = (bx1 - bx0) / pw * request.xs
-            ys_mm = (by1 - by0) / ph * request.ys
-            x0_mm = request.x0 + bx0 / pw * request.xs
-            y0_mm = request.y0 + by0 / ph * request.ys
+            if rotate_output:
+                # Предпросмотр повёрнут в портрет (по часовой стрелке из
+                # альбомного скана A4 297 × 210). Возвращаем рамку в
+                # координаты сканера: x_предпросмотра ↔ y_сканера.
+                xs_mm = (by1 - by0) / ph * request.xs
+                ys_mm = (bx1 - bx0) / pw * request.ys
+                x0_mm = request.x0 + by0 / ph * request.xs
+                y0_mm = request.y0 + (pw - bx1) / pw * request.ys
+            else:
+                xs_mm = (bx1 - bx0) / pw * request.xs
+                ys_mm = (by1 - by0) / ph * request.ys
+                x0_mm = request.x0 + bx0 / pw * request.xs
+                y0_mm = request.y0 + by0 / ph * request.ys
             if xs_mm >= 1.0 and ys_mm >= 1.0:
                 request = ms.ScanRequest(
                     x0=x0_mm, y0=y0_mm, xs=xs_mm, ys=ys_mm,
@@ -2132,17 +2227,20 @@ class TwainScanDialog:
             crop_log = (f" crop=({bx0:.0f},{by0:.0f})-({bx1:.0f},{by1:.0f})"
                         f" preview={crop['preview_size']}{region_note}")
         self._log(f"start {kind}: out={self.out} dpi={scan_dpi} color={color} "
-                  f"preset={preset} calibration={do_calibration}{crop_log}")
+                  f"preset={preset} calibration={do_calibration} "
+                  f"rotate={int(rotate_output)}{crop_log}")
         prev_worker = self._worker_thread
         if prev_worker is not None and not prev_worker.is_alive():
             prev_worker = None
         self._worker_thread = threading.Thread(
             target=self._worker,
-            args=(kind, request, do_calibration, post_crop, prev_worker),
+            args=(kind, request, do_calibration, post_crop, prev_worker,
+                  rotate_output),
             daemon=True)
         self._worker_thread.start()
 
-    def _worker(self, kind, request, do_calibration, crop=None, wait_worker=None):
+    def _worker(self, kind, request, do_calibration, crop=None, wait_worker=None,
+                rotate=False):
         started = time.monotonic()
 
         def report(text):
@@ -2167,6 +2265,10 @@ class TwainScanDialog:
                 # предпросмотр показывается сразу, BMP для PaperPort
                 # сохраняется сразу, а парковка/закрытие идут фоном.
                 finish_device=False)
+            if rotate:
+                # A4 на стекле лежал боком (297 × 210) — возвращаем портрет
+                # 210 × 297.  Поворот по часовой стрелке.
+                image = np.ascontiguousarray(np.rot90(image, k=-1))
             if kind == "scan":
                 pil = Image.fromarray(image)
                 if crop is not None:
@@ -2252,7 +2354,8 @@ class TwainScanDialog:
                         self._set_busy_ui(False)
                         self._set_status(
                             f"Предпросмотр готов за {_format_duration(elapsed)}. "
-                            "Можно задать рамку или нажать «Сканировать».")
+                            "Рамка обрезки показана — её можно изменить "
+                            "и нажать «Сканировать».")
                     else:
                         elapsed = self._stop_timer("Сканирование", success=True)
                         self._set_status(
