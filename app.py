@@ -1083,6 +1083,9 @@ class TwainScanDialog:
         self.engine = None
         self.busy = False
         self.cancel_event = None
+        self.ready_path = Path(str(self.out) + ".ready")
+        self._worker_thread = None
+        self._worker_done = threading.Event()
         self.result_code = 5          # 0 — скан готов, 5 — отмена пользователем
         self.preview_sig = None
         self.preview_photo = None
@@ -2065,6 +2068,11 @@ class TwainScanDialog:
         self.busy = True
         self._close_when_stopped = False
         self.cancel_event = threading.Event()
+        try:
+            self.ready_path.unlink()
+        except OSError:
+            pass
+        self._worker_done.clear()
         self._job_kind = kind
         self._job_dpi = scan_dpi
         self._job_label = self.preset_var.get()
@@ -2125,9 +2133,11 @@ class TwainScanDialog:
                         f" preview={crop['preview_size']}{region_note}")
         self._log(f"start {kind}: out={self.out} dpi={scan_dpi} color={color} "
                   f"preset={preset} calibration={do_calibration}{crop_log}")
-        threading.Thread(target=self._worker,
-                         args=(kind, request, do_calibration, post_crop),
-                         daemon=True).start()
+        self._worker_thread = threading.Thread(
+            target=self._worker,
+            args=(kind, request, do_calibration, post_crop),
+            daemon=True)
+        self._worker_thread.start()
 
     def _worker(self, kind, request, do_calibration, crop=None):
         started = time.monotonic()
@@ -2143,7 +2153,11 @@ class TwainScanDialog:
                 self.engine.open()
             image = self.engine.scan(
                 request, do_calibration=do_calibration, progress=report,
-                should_cancel=self.cancel_event.is_set)
+                should_cancel=self.cancel_event.is_set,
+                # Финальный скан: BMP сохраняется и отдаётся в PaperPort
+                # сразу после чтения строк. Возврат каретки и выключение
+                # лампы идут фоном в finally/close — данные не ждут парковки.
+                finish_device=(kind != "scan"))
             if kind == "scan":
                 pil = Image.fromarray(image)
                 if crop is not None:
@@ -2168,6 +2182,12 @@ class TwainScanDialog:
                 self._log(f"done: {pil.width}x{pil.height} {pil.mode} "
                           f"bytes={self.out.stat().st_size} "
                           f"elapsed={time.monotonic() - started:.1f}s")
+                # Сигнал TWAIN-источнику: BMP полностью записан, можно
+                # начинать передачу в PaperPort, не дожидаясь парковки.
+                ready_tmp = Path(str(self.ready_path) + ".tmp")
+                ready_tmp.write_text("ok\n", encoding="ascii")
+                os.replace(ready_tmp, self.ready_path)
+                self._log("bmp ready for TWAIN transfer")
             self.events.put(("result", kind, image, request.xdpi))
         except ScanCancelled:
             self._log(f"cancelled by user after {time.monotonic() - started:.1f}s")
@@ -2186,6 +2206,7 @@ class TwainScanDialog:
         finally:
             if kind == "scan":
                 self._close_engine()
+            self._worker_done.set()
 
     def _poll(self):
         if self._shutting_down:
@@ -2213,7 +2234,7 @@ class TwainScanDialog:
                             f"Готово за {_format_duration(elapsed)}. "
                             "Передаю изображение в PaperPort…", "#1a7f37")
                         self.cancel_btn.configure(state="disabled")
-                        self.root.after(600, self._finish_success)
+                        self.root.after(250, self._finish_success)
                         return
                 elif kind == "cancelled":
                     job = msg[1]
@@ -2277,7 +2298,53 @@ class TwainScanDialog:
             self.root.mainloop()
         finally:
             self._close_engine()
+            worker = self._worker_thread
+            if worker is not None and worker.is_alive():
+                # Окно уже закрыто, BMP уже передан (или ошибка/отмена
+                # обработаны). Даём фоновой парковке каретки завершиться;
+                # TWAIN-источник в это время уже отдаёт BMP в PaperPort.
+                worker.join(timeout=90)
+                if worker.is_alive():
+                    self._log("shutdown: scanner cleanup still running")
+                self._close_engine()
         return int(self.result_code)
+
+
+_SCANNER_MUTEX = None
+
+
+def _acquire_scanner_mutex(timeout_ms: int = 180000) -> None:
+    """Не даём новому helper открыть сканер, пока предыдущий паркует каретку.
+
+    TWAIN DS может выгружаться PaperPort между сканами, поэтому его
+    статический хэндл helper-процесса не переживает перезагрузку DS.
+    Именованный мьютекс ОС живёт, пока жив процесс-владелец, и корректно
+    освобождается при его завершении (в том числе при os._exit).
+    """
+    global _SCANNER_MUTEX
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL,
+                                     wintypes.LPCWSTR]
+        k32.CreateMutexW.restype = wintypes.HANDLE
+        k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        k32.WaitForSingleObject.restype = wintypes.DWORD
+        handle = k32.CreateMutexW(None, False, "Local\\SvoiScan-TWAIN-Scanner")
+        if not handle:
+            return
+        wr = k32.WaitForSingleObject(handle, int(timeout_ms))
+        if wr in (0x00000000, 0x00000080):   # WAIT_OBJECT_0 / WAIT_ABANDONED
+            _SCANNER_MUTEX = handle
+        else:
+            try:
+                k32.CloseHandle(handle)
+            except Exception:
+                pass
+    except Exception:
+        # Блокировка — вспомогательная: без неё скан всё равно должен работать.
+        pass
 
 
 def twain_scan_cli(argv) -> int:
@@ -2329,6 +2396,9 @@ def twain_scan_cli(argv) -> int:
     initial_recipe_id = saved.get("recipe_id") if isinstance(
         saved.get("recipe_id"), str) else None
 
+    # Предыдущий helper после ранней выдачи BMP ещё паркует каретку. Новый
+    # helper подождёт его здесь, прежде чем открывать диалог и сканер.
+    _acquire_scanner_mutex()
     try:
         root = tk.Tk()
     except Exception:

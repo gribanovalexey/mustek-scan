@@ -242,9 +242,11 @@ class ScanEngine:
     # ---- основное сканирование ----
     def scan(self, request: ms.ScanRequest, do_calibration: bool = True,
              progress: Callable[[str], None] | None = None,
-             should_cancel: Callable[[], bool] | None = None) -> np.ndarray:
+             should_cancel: Callable[[], bool] | None = None,
+             finish_device: bool = True) -> np.ndarray:
         try:
-            return self._scan_inner(request, do_calibration, progress, should_cancel)
+            return self._scan_inner(request, do_calibration, progress, should_cancel,
+                                    finish_device=finish_device)
         except ScanCancelled:
             self._cleanup_after_error(fast=True)
             raise
@@ -265,7 +267,8 @@ class ScanEngine:
 
     def _scan_inner(self, request: ms.ScanRequest, do_calibration: bool = True,
                     progress: Callable[[str], None] | None = None,
-                    should_cancel=None) -> np.ndarray:
+                    should_cancel=None,
+                    finish_device: bool = True) -> np.ndarray:
         """Вернуть изображение uint8: (H, W) для серого или (H, W, 3) для цвета."""
         if not self.opened:
             self.open()
@@ -321,7 +324,7 @@ class ScanEngine:
                 raw_lines.append(self.device.read_exact(params.scan_bpl))
             if progress:
                 progress("Обработка изображения…")
-            return self._assemble_color(raw_lines, params)
+            return self._assemble_color(raw_lines, params, finish_device)
         elif not params.color:
             raw_lines = []
             for _ in range(params.pixel_ys + params.overscan_lines):
@@ -329,7 +332,7 @@ class ScanEngine:
                 raw_lines.append(self.device.read_exact(params.scan_bpl)[:params.pixel_xs])
             if progress:
                 progress("Обработка изображения…")
-            return self._assemble_gray(raw_lines, params)
+            return self._assemble_gray(raw_lines, params, finish_device)
         else:
             raise ms.ScannerError("Цветной line-mode пока не поддерживается")
 
@@ -342,7 +345,8 @@ class ScanEngine:
         except Exception:
             pass
 
-    def _assemble_gray(self, raw_lines: list[bytes], params: ms.ScanParameters) -> np.ndarray:
+    def _assemble_gray(self, raw_lines: list[bytes], params: ms.ScanParameters,
+                       finish_device: bool = True) -> np.ndarray:
         # отбрасываем overscan в начале (для данной модели у серого он 0)
         lines = raw_lines[params.overscan_lines:params.overscan_lines + params.pixel_ys]
         arr = np.frombuffer(b"".join(lines), dtype=np.uint8).reshape(params.pixel_ys, params.pixel_xs)
@@ -354,13 +358,16 @@ class ScanEngine:
                 val = self._process_channel(arr16, cal)
                 g = self._gamma_table()
                 out = g[(val >> 8).astype(np.uint32)]
-                self._finish_scan_device()
+                if finish_device:
+                    self._finish_scan_device()
                 return out.astype(np.uint8)
-        self._finish_scan_device()
+        if finish_device:
+            self._finish_scan_device()
         g = self._gamma_table()
         return g[arr].astype(np.uint8)
 
-    def _assemble_color(self, raw_lines: list[bytes], params: ms.ScanParameters) -> np.ndarray:
+    def _assemble_color(self, raw_lines: list[bytes], params: ms.ScanParameters,
+                        finish_device: bool = True) -> np.ndarray:
         # разбираем все сырые строки (пиксели RGB вперемешку)
         used = b"".join(line[:params.pixel_xs * 3] for line in raw_lines)
         raw = np.frombuffer(used, dtype=np.uint8).reshape(len(raw_lines), params.pixel_xs, 3)
@@ -379,7 +386,8 @@ class ScanEngine:
                     out[:, :, c] = gtab[(v >> 8).astype(np.uint32)]
                     continue
             out[:, :, c] = gtab[vals >> 8]
-        self._finish_scan_device()
+        if finish_device:
+            self._finish_scan_device()
         return out
 
 

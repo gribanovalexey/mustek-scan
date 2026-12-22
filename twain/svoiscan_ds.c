@@ -56,6 +56,9 @@ static int g_img_pixeltype = TWPT_RGB;
 static int g_img_dpi = 300;
 static int g_img_dib_ready = 0;
 static int g_close_notified = 0;
+/* Helper остаётся жив, пока паркует каретку/гасит лампу.  BMP уже отдан
+   приложению по ready-маркеру; перед следующим сканом дожидаемся helper. */
+static HANDLE g_helper_proc = NULL;
 
 
 /* ------------------------------------------------------------------ */
@@ -584,11 +587,49 @@ static TW_UINT16 dat_capability(TW_UINT16 msg, TW_CAPABILITY *cap)
 
 static void cleanup_out(void)
 {
-    if (g_out[0])
+    char ready[MAX_PATH + 16];
+    if (g_out[0]) {
         DeleteFileA(g_out);
+        snprintf(ready, sizeof(ready), "%s.ready", g_out);
+        DeleteFileA(ready);
+        snprintf(ready, sizeof(ready), "%s.ready.tmp", g_out);
+        DeleteFileA(ready);
+    }
     g_have_bmp = 0;
     g_have_dims = 0;
     g_img_dib_ready = 0;
+}
+
+static int ready_file_exists(void)
+{
+    char ready[MAX_PATH + 16];
+    DWORD attrs;
+    snprintf(ready, sizeof(ready), "%s.ready", g_out);
+    attrs = GetFileAttributesA(ready);
+    return attrs != INVALID_FILE_ATTRIBUTES &&
+           (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+
+/* Дождаться helper предыдущего скана (он уже отдал BMP и только паркует
+   каретку/выключает лампу), чтобы новый скан не открыл устройство
+   одновременно с ним. */
+static void reap_previous_helper(DWORD wait_ms)
+{
+    DWORD wr, code = 0;
+    if (!g_helper_proc)
+        return;
+    wr = WaitForSingleObject(g_helper_proc, wait_ms);
+    if (wr == WAIT_OBJECT_0) {
+        GetExitCodeProcess(g_helper_proc, &code);
+        log_msg("previous helper finished rc=%lu", (unsigned long)code);
+    } else {
+        log_msg("previous helper still parking after %lu ms; terminating",
+                (unsigned long)wait_ms);
+        TerminateProcess(g_helper_proc, 998);
+        WaitForSingleObject(g_helper_proc, 3000);
+    }
+    CloseHandle(g_helper_proc);
+    g_helper_proc = NULL;
 }
 
 static int read_u16(const unsigned char *p)
@@ -650,6 +691,7 @@ static int run_scan_helper(void)
     char tempdir[MAX_PATH];
     char cmd[MAX_PATH * 3];
     char logfile[MAX_PATH];
+    char ready[MAX_PATH + 16];
     STARTUPINFOA si;
     PROCESS_INFORMATION pi;
     DWORD wr, code = 0;
@@ -657,12 +699,17 @@ static int run_scan_helper(void)
     int color;
     FILE *f;
 
+    reap_previous_helper(65000);
     cleanup_out();
     tempdir[0] = 0;
     if (!GetTempPathA(MAX_PATH, tempdir))
         strcpy(tempdir, "C:\\Windows\\Temp\\");
     snprintf(g_out, MAX_PATH, "%ssvoiscan_twain_%lu.bmp", tempdir,
              (unsigned long)GetCurrentProcessId());
+    snprintf(ready, sizeof(ready), "%s.ready", g_out);
+    DeleteFileA(ready);
+    snprintf(ready, sizeof(ready), "%s.ready.tmp", g_out);
+    DeleteFileA(ready);
     color = (g_pixeltype == TWPT_RGB) ? 1 : 0;
     snprintf(cmd, sizeof(cmd), "\"%s\" --twain-scan \"%s\" --dpi %d --color %d",
              g_exe, g_out, g_dpi, color);
@@ -677,11 +724,26 @@ static int run_scan_helper(void)
         log_msg("CreateProcess failed: %lu cmd=%s", (unsigned long)GetLastError(), cmd);
         return 1;
     }
-    wr = WaitForSingleObject(pi.hProcess, 600000UL);
-    if (wr != WAIT_OBJECT_0) {
-        log_msg("helper timeout, terminating");
-        TerminateProcess(pi.hProcess, 999);
-        WaitForSingleObject(pi.hProcess, 3000);
+    /* Ждём либо выхода helper, либо ready-маркера: helper пишет BMP, затем
+       сообщает о готовности и продолжает парковку каретки уже в фоне.
+       PaperPort получает изображение, не дожидаясь возврата каретки. */
+    for (;;) {
+        wr = WaitForSingleObject(pi.hProcess, 50);
+        if (wr == WAIT_OBJECT_0)
+            break;
+        if (ready_file_exists() && inspect_bmp()) {
+            log_msg("helper bmp ready in %lu ms; helper still parking",
+                    (unsigned long)(GetTickCount() - ticks));
+            g_helper_proc = pi.hProcess;
+            CloseHandle(pi.hThread);
+            return 0;
+        }
+        if (GetTickCount() - ticks > 600000UL) {
+            log_msg("helper timeout, terminating");
+            TerminateProcess(pi.hProcess, 999);
+            WaitForSingleObject(pi.hProcess, 3000);
+            break;
+        }
     }
     GetExitCodeProcess(pi.hProcess, &code);
     CloseHandle(pi.hThread);
