@@ -1,5 +1,5 @@
 #define MyAppName "СвойСкан"
-#define MyAppVersion "1.1.1"
+#define MyAppVersion "1.1.2"
 #define MyAppPublisher "СвойСкан"
 #define MyAppExeName "СвойСкан.exe"
 
@@ -10,7 +10,7 @@ AppVersion={#MyAppVersion}
 AppVerName={#MyAppName} {#MyAppVersion}
 AppPublisher={#MyAppPublisher}
 AppComments=Бесплатная программа для планшетного сканера Mustek ScanExpress A3 USB
-VersionInfoVersion=1.1.1.0
+VersionInfoVersion=1.1.2.0
 VersionInfoDescription=Установщик СвойСкан
 VersionInfoProductName={#MyAppName}
 VersionInfoProductVersion={#MyAppVersion}

@@ -1997,12 +1997,12 @@ class TwainScanDialog:
         _save_twain_settings(dpi, color, preset, calibration,
                              recipe["id"] if recipe else "")
 
-    def _close_engine(self):
+    def _close_engine(self, fast: bool = False):
         engine = self.engine
         self.engine = None
         if engine is not None:
             try:
-                engine.close()
+                engine.close(fast=fast)
             except Exception:
                 pass
             self._log("engine closed")
@@ -2011,7 +2011,9 @@ class TwainScanDialog:
         if self._shutting_down:
             return
         self._shutting_down = True
-        self._close_engine()
+        # После отмены/закрытия окна не ждём длительную парковку каретки:
+        # PaperPort не должен оставаться в состоянии «сканирование идёт».
+        self._close_engine(fast=True)
         try:
             self.root.destroy()
         except Exception:
@@ -2169,6 +2171,9 @@ class TwainScanDialog:
             self.events.put(("result", kind, image, request.xdpi))
         except ScanCancelled:
             self._log(f"cancelled by user after {time.monotonic() - started:.1f}s")
+            # Закрываем движок в фоновом потоке, чтобы окно и PaperPort не
+            # ждали остановку/парковку каретки в UI-потоке.
+            self._close_engine(fast=True)
             self.events.put(("cancelled", kind))
         except Exception as exc:
             detail = traceback.format_exc()
@@ -2392,4 +2397,16 @@ def self_test() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    _rc = main()
+    if "--twain-scan" in sys.argv:
+        # TWAIN DS ждёт завершения helper-процесса и только потом сообщает
+        # PaperPort об окончании скана. Не тратим время на штатную финализацию
+        # интерпретатора/Tk: после закрытия окна процесс должен завершиться
+        # как можно быстрее, чтобы PaperPort не оставался «в сканировании».
+        try:
+            sys.stdout.flush()
+            sys.stderr.flush()
+        except Exception:
+            pass
+        os._exit(int(_rc))
+    sys.exit(_rc)

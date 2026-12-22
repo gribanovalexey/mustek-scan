@@ -72,15 +72,15 @@ class ScanEngine:
             self.opened = False
             raise
 
-    def close(self) -> None:
+    def close(self, fast: bool = False) -> None:
         if not self.opened:
             return
         try:
             try:
                 self.device.stop_scan()
-                self.device.wait_for_positioning(timeout=30)
+                self.device.wait_for_positioning(timeout=3 if fast else 30)
                 self.device.carriage_home()
-                self.device.wait_for_positioning(timeout=30)
+                self.device.wait_for_positioning(timeout=3 if fast else 30)
             except Exception:
                 pass
             if self.lamp_is_on:
@@ -93,7 +93,7 @@ class ScanEngine:
             self.device.close()
             self.opened = False
 
-    def wait_for_lamp(self, seconds: float = 10.0) -> None:
+    def wait_for_lamp(self, seconds: float = 10.0, should_cancel=None) -> None:
         """Короткий прогрев лампы после включения (CIS + лампа)."""
         if not self.lamp_is_on:
             self.device.lamp_control(True, False)
@@ -102,11 +102,20 @@ class ScanEngine:
         left = seconds - (time.monotonic() - self.lamp_on_at)
         if left > 0:
             self.log(f"Прогрев лампы: {left:.0f} с…")
-            time.sleep(left)
+            # Сон короткими шагами: отмена должна срабатывать сразу, а не
+            # ждать конца прогрева.
+            deadline = time.monotonic() + left
+            while True:
+                _check_cancel(should_cancel)
+                remain = deadline - time.monotonic()
+                if remain <= 0:
+                    break
+                time.sleep(min(0.1, remain))
 
     # ---- низкоуровневые шаги сканирования ----
     def _start_scan_extended(self, request: ms.ScanRequest, action: str,
-                             progress: Callable[[str], None] | None = None) -> ms.ScanParameters:
+                             progress: Callable[[str], None] | None = None,
+                             should_cancel=None) -> ms.ScanParameters:
         self.device.wait_for_positioning()
         params = self.device.setup_scan(request, action)
         self.device.set_exposure(self.exposure)
@@ -115,6 +124,7 @@ class ScanEngine:
         self.device.start_scan()
         ready = False
         for _ in range(600):
+            _check_cancel(should_cancel)
             if self.device.is_data_ready():
                 ready = True
                 break
@@ -169,7 +179,8 @@ class ScanEngine:
                             backtrack=False, backtrack_lines=0)
         if progress:
             progress("Калибровка: белая полоса…")
-        params = self._start_scan_extended(req_white, "calibrate", progress)
+        params = self._start_scan_extended(req_white, "calibrate", progress,
+                                           should_cancel)
         if request.color:
             raw = self._read_color_lines(params.pixel_ys, params.scan_bpl, params.pixel_xs,
                                          should_cancel)
@@ -188,7 +199,8 @@ class ScanEngine:
         self.device.lamp_control(False, False)
         self.lamp_is_on = False
         time.sleep(0.3)
-        params2 = self._start_scan_extended(req_black, "calibrate", progress)
+        params2 = self._start_scan_extended(req_black, "calibrate", progress,
+                                            should_cancel)
         if request.color:
             raw = self._read_color_lines(params2.pixel_ys, params2.scan_bpl, params2.pixel_xs,
                                          should_cancel)
@@ -234,20 +246,20 @@ class ScanEngine:
         try:
             return self._scan_inner(request, do_calibration, progress, should_cancel)
         except ScanCancelled:
-            self._cleanup_after_error()
+            self._cleanup_after_error(fast=True)
             raise
         except Exception:
             self._cleanup_after_error()
             raise
 
-    def _cleanup_after_error(self) -> None:
+    def _cleanup_after_error(self, fast: bool = False) -> None:
         if not self.opened:
             return
         try:
             self.device.stop_scan()
-            self.device.wait_for_positioning(timeout=15)
+            self.device.wait_for_positioning(timeout=3 if fast else 15)
             self.device.carriage_home()
-            self.device.wait_for_positioning(timeout=15)
+            self.device.wait_for_positioning(timeout=3 if fast else 15)
         except Exception:
             pass
 
@@ -262,7 +274,7 @@ class ScanEngine:
         if request.use_ta:
             raise ms.ScannerError("Прозрачный адаптер не поддерживается")
 
-        self.wait_for_lamp(10.0)
+        self.wait_for_lamp(10.0, should_cancel)
         _check_cancel(should_cancel)
         if progress:
             progress("Подготовка сканера…")
@@ -293,6 +305,7 @@ class ScanEngine:
         self.device.start_scan()
         ready = False
         for _ in range(600):
+            _check_cancel(should_cancel)
             if self.device.is_data_ready():
                 ready = True
                 break
