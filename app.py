@@ -101,6 +101,13 @@ class ScanApp:
         self.crop_box = None          # [x0, y0, x1, y1] в пикселях изображения
         self._crop_drag = None
         self._preview_geom = None     # (left, top, width, height) показа изображения
+        self._display_is_preview = False
+        self.preview_sig = None
+        self._job_kind = "scan"
+        self._worker_thread = None
+        self._shutting_down = False
+        self._parking = False
+        self.recipes: list[dict] = []
 
         self._configure_root()
         self._build_styles()
@@ -114,7 +121,7 @@ class ScanApp:
     def _configure_root(self):
         self.root.title(f"{APP_NAME} — {APP_SUBTITLE}")
         self.root.geometry("1260x800")
-        self.root.minsize(1020, 660)
+        self.root.minsize(1060, 700)
         self.root.configure(bg=BG)
 
         try:
@@ -124,6 +131,7 @@ class ScanApp:
 
         self.root.bind("<Control-s>", lambda _e: self.save_image())
         self.root.bind("<F5>", lambda _e: self.start_scan())
+        self.root.bind("<F6>", lambda _e: self.start_preview())
         self.root.bind("<Return>", self._on_return_key)
         self.root.bind("<Escape>", self._on_escape_key)
 
@@ -177,6 +185,30 @@ class ScanApp:
         self.style.map("CropApply.TButton",
                        background=[("active", ACCENT_ACTIVE)],
                        foreground=[("disabled", "#f4f8ff")])
+        # Стили, общие с редактором предустановок (он вызывается и из
+        # TwainScanDialog, и из основного приложения).
+        self.style.configure("TwainAccent.TButton", font=(FONT, 11, "bold"),
+                             background=ACCENT, foreground="white",
+                             borderwidth=0, padding=(14, 10))
+        self.style.map("TwainAccent.TButton",
+                       background=[("active", ACCENT_ACTIVE),
+                                   ("disabled", "#a8c6f5")],
+                       foreground=[("disabled", "#f4f8ff")])
+        self.style.configure("TwainQuiet.TButton", font=(FONT, 9),
+                             background="#e7edf6", foreground=INK,
+                             borderwidth=0, padding=(10, 7))
+        self.style.map("TwainQuiet.TButton",
+                       background=[("active", "#d6e2f2"),
+                                   ("disabled", "#f1f4f9")],
+                       foreground=[("disabled", "#a4b2c2")])
+        self.style.configure("TwainLink.TButton", font=(FONT, 9),
+                             background=CARD, foreground=ACCENT,
+                             borderwidth=0, padding=(2, 0))
+        self.style.map("TwainLink.TButton",
+                       background=[("active", "#eef4ff"),
+                                   ("disabled", CARD)],
+                       foreground=[("active", ACCENT_ACTIVE),
+                                   ("disabled", "#a4b2c2")])
         self.style.configure("Thin.Horizontal.TProgressbar",
                              troughcolor="#dce6f2", background=ACCENT,
                              borderwidth=0, lightcolor=ACCENT,
@@ -201,12 +233,12 @@ class ScanApp:
         self.root.grid_rowconfigure(1, weight=1)
 
         # Шапка
-        header = tk.Frame(self.root, bg="#0d2843", height=86)
+        header = tk.Frame(self.root, bg="#0d2843", height=96)
         header.grid(row=0, column=0, sticky="ew")
         header.grid_propagate(False)
         header.grid_columnconfigure(1, weight=1)
         left_head = tk.Frame(header, bg="#0d2843")
-        left_head.grid(row=0, column=0, sticky="w", padx=26, pady=13)
+        left_head.grid(row=0, column=0, sticky="w", padx=26, pady=(8, 2))
         tk.Label(left_head, text=APP_NAME, bg="#0d2843", fg="white",
                  font=(FONT, 23, "bold")).pack(anchor="w")
         tk.Label(left_head, text=f"Программа для сканера {APP_SUBTITLE}",
@@ -224,88 +256,91 @@ class ScanApp:
 
         # Левая карточка параметров
         left = tk.Frame(main, bg=CARD, highlightbackground=BORDER,
-                        highlightthickness=1, width=300)
+                        highlightthickness=1, width=330)
         left.grid(row=0, column=0, sticky="nsw", padx=(0, 18))
         left.grid_columnconfigure(0, weight=1)
         inner = tk.Frame(left, bg=CARD)
-        inner.grid(row=0, column=0, sticky="nsew", padx=20, pady=18)
+        inner.grid(row=0, column=0, sticky="nsew", padx=18, pady=14)
         inner.grid_columnconfigure(0, weight=1)
-
-        tk.Label(inner, text="Параметры", bg=CARD, fg=INK,
-                 font=(FONT, 16, "bold")).grid(row=0, column=0, sticky="w")
-        tk.Label(inner, text="Настройте скан и нажмите кнопку",
-                 bg=CARD, fg=MUTED, font=(FONT, 9)).grid(row=1, column=0, sticky="w", pady=(0, 16))
 
         self.mode_var = tk.StringVar(value=MODES[0])
         self.dpi_var = tk.StringVar(value=DPIS[0])
         self.preset_var = tk.StringVar(value=PRESETS[0][0])
         self.calib_var = tk.BooleanVar(value=True)
+        self.recipe_var = tk.StringVar(value="")
+        self.recipes = _load_scan_recipes()
+        self._apply_recipe_fields(self._initial_recipe())
 
-        row = 2
-        tk.Label(inner, text="Режим", bg=CARD, fg=INK, font=(FONT, 10, "bold")).grid(
-            row=row, column=0, sticky="w")
+        row = 0
+        recipe_head = tk.Frame(inner, bg=CARD)
+        recipe_head.grid(row=row, column=0, sticky="ew")
+        tk.Label(recipe_head, text="Режимы сканирования", bg=CARD, fg=INK,
+                 font=(FONT, 13, "bold")).pack(side="left")
         row += 1
-        self.mode_cb = ttk.Combobox(inner, textvariable=self.mode_var, values=MODES,
-                                    state="readonly", font=(FONT, 10))
-        self.mode_cb.grid(row=row, column=0, sticky="ew", pady=(4, 14))
+        self.edit_recipe_btn = ttk.Button(
+            inner, text="Изменить…", command=self.edit_recipe,
+            style="TwainLink.TButton")
+        self.edit_recipe_btn.grid(row=row, column=0, sticky="e", pady=(0, 2))
         row += 1
-        tk.Label(inner, text="Разрешение", bg=CARD, fg=INK, font=(FONT, 10, "bold")).grid(
-            row=row, column=0, sticky="w")
+        self.recipe_radios_frame = tk.Frame(inner, bg=CARD)
+        self.recipe_radios_frame.grid(row=row, column=0, sticky="ew",
+                                      pady=(1, 2))
         row += 1
-        self.dpi_cb = ttk.Combobox(inner, textvariable=self.dpi_var, values=DPIS,
-                                   state="readonly", font=(FONT, 10))
-        self.dpi_cb.grid(row=row, column=0, sticky="ew", pady=(4, 14))
-        row += 1
-        tk.Label(inner, text="Область сканирования", bg=CARD, fg=INK,
-                 font=(FONT, 10, "bold")).grid(row=row, column=0, sticky="w")
-        row += 1
+
+        # Поля ниже скрыты из интерфейса (режим выбирается радиокнопками), но
+        # используются логикой предустановок, редактором и сохранением.
+        self.mode_cb = ttk.Combobox(inner, textvariable=self.mode_var,
+                                    values=MODES, state="readonly",
+                                    font=(FONT, 10))
+        self.dpi_cb = ttk.Combobox(inner, textvariable=self.dpi_var,
+                                   values=DPIS, state="readonly",
+                                   font=(FONT, 10))
         self.preset_cb = ttk.Combobox(inner, textvariable=self.preset_var,
                                       values=[p[0] for p in PRESETS],
                                       state="readonly", font=(FONT, 10))
-        self.preset_cb.grid(row=row, column=0, sticky="ew", pady=(4, 14))
-        row += 1
-        tk.Label(inner,
-                 text="A4 сканируется боком (297 × 210): лист положите верхом "
-                      "к левому краю — скан быстрее, результат повернётся "
-                      "в портрет автоматически.",
-                 bg=CARD, fg=MUTED, font=(FONT, 8), justify="left",
-                 wraplength=250).grid(row=row, column=0, sticky="w",
-                                      pady=(0, 12))
-        row += 1
-
         self.calib_chk = ttk.Checkbutton(
             inner, text="Калибровка по белому и чёрному",
             variable=self.calib_var, style="Card.TCheckbutton")
-        self.calib_chk.grid(row=row, column=0, sticky="w")
-        row += 1
-        tk.Label(inner, text="Убирает вертикальные полосы. Требует\nоколо 10 секунд.",
-                 bg=CARD, fg=MUTED, font=(FONT, 9), justify="left").grid(
-            row=row, column=0, sticky="w", pady=(2, 18))
-        row += 1
 
+        self.a4_hint = tk.Label(
+            inner,
+            text="A4 сканируется боком (297 × 210): лист положите верхом "
+                 "к левому краю — скан быстрее, результат повернётся "
+                 "в портрет автоматически.",
+            bg=CARD, fg=MUTED, font=(FONT, 8), justify="left",
+            wraplength=270)
+        self.a4_hint.grid(row=row, column=0, sticky="w", pady=(0, 8))
+        row += 1
+        self._rebuild_recipe_radios()
+        self._update_a4_hint()
+
+        self.preview_btn = ttk.Button(inner, text="Предпросмотр  (F6)",
+                                      command=self.start_preview,
+                                      style="Secondary.TButton")
+        self.preview_btn.grid(row=row, column=0, sticky="ew")
+        row += 1
         self.scan_btn = ttk.Button(inner, text="Сканировать  (F5)",
                                    command=self.start_scan, style="Accent.TButton")
-        self.scan_btn.grid(row=row, column=0, sticky="ew")
+        self.scan_btn.grid(row=row, column=0, sticky="ew", pady=(7, 0))
         row += 1
-        self.cancel_btn = ttk.Button(inner, text="Остановить",
+        self.cancel_btn = ttk.Button(inner, text="Отмена",
                                      command=self.cancel_scan,
                                      style="Secondary.TButton", state="disabled")
-        self.cancel_btn.grid(row=row, column=0, sticky="ew", pady=(8, 0))
+        self.cancel_btn.grid(row=row, column=0, sticky="ew", pady=(7, 0))
         row += 1
         self.progress = ttk.Progressbar(inner, mode="indeterminate",
                                         style="Thin.Horizontal.TProgressbar")
-        self.progress.grid(row=row, column=0, sticky="ew", pady=(14, 6))
+        self.progress.grid(row=row, column=0, sticky="ew", pady=(12, 6))
         row += 1
         self.elapsed_var = tk.StringVar(value="Время сканирования: —")
         self.elapsed_label = tk.Label(inner, textvariable=self.elapsed_var,
                                       bg=CARD, fg=MUTED, font=(FONT, 9, "bold"),
                                       anchor="w")
-        self.elapsed_label.grid(row=row, column=0, sticky="w", pady=(0, 2))
-        row += 1
+        # Время показывается прямо на кнопке действия; отдельная строка скрыта.
         self.status_var = tk.StringVar(value="Готов к работе")
         self.status_label = tk.Label(inner, textvariable=self.status_var, bg=CARD,
                                      fg=MUTED, font=(FONT, 9), justify="left",
-                                     wraplength=235, anchor="w")
+                                     wraplength=285, anchor="w")
         self.status_label.grid(row=row, column=0, sticky="ew")
 
         # Правая карточка результата
@@ -318,8 +353,9 @@ class ScanApp:
         toolbar = tk.Frame(right, bg=CARD)
         toolbar.grid(row=0, column=0, sticky="ew", padx=20, pady=(14, 10))
         toolbar.grid_columnconfigure(0, weight=1)
-        tk.Label(toolbar, text="Результат", bg=CARD, fg=INK,
-                 font=(FONT, 16, "bold")).grid(row=0, column=0, sticky="w")
+        self.right_title = tk.Label(toolbar, text="Результат", bg=CARD, fg=INK,
+                                    font=(FONT, 16, "bold"))
+        self.right_title.grid(row=0, column=0, sticky="w")
 
         btns = tk.Frame(toolbar, bg=CARD)
         btns.grid(row=0, column=1, sticky="e")
@@ -363,10 +399,11 @@ class ScanApp:
         footer = tk.Frame(right, bg=CARD)
         footer.grid(row=2, column=0, sticky="ew", padx=20, pady=(9, 12))
         footer.grid_columnconfigure(0, weight=1)
-        self.result_info_var = tk.StringVar(value="Изображение ещё не получено")
+        self.result_info_var = tk.StringVar(value="Предпросмотр ещё не выполнялся")
         tk.Label(footer, textvariable=self.result_info_var, bg=CARD, fg=MUTED,
                  font=(FONT, 9)).grid(row=0, column=0, sticky="w")
-        self.footer_hint_var = tk.StringVar(value="Ctrl+S — сохранить")
+        self.footer_hint_var = tk.StringVar(
+            value="F6 — предпросмотр  ·  F5 — сканировать")
         tk.Label(footer, textvariable=self.footer_hint_var, bg=CARD, fg="#93a3b5",
                  font=(FONT, 9)).grid(row=0, column=1, sticky="e")
 
@@ -376,12 +413,16 @@ class ScanApp:
         self.preview.delete("all")
         w = max(self.preview.winfo_width(), 500)
         h = max(self.preview.winfo_height(), 380)
-        self.preview.create_text(w // 2, h // 2 - 22, text="Здесь появится скан",
-                                 fill="#60768f", font=(FONT, 18, "bold"))
+        self.preview.create_text(w // 2, h // 2 - 34,
+                                 text="Здесь появится скан",
+                                 fill="#60768f", font=(FONT, 18, "bold"),
+                                 width=max(240, w - 80), justify="center")
         self.preview.create_text(
-            w // 2, h // 2 + 16,
-            text="Выберите параметры слева и нажмите «Сканировать»",
-            fill="#8598ad", font=(FONT, 10))
+            w // 2, h // 2 + 26,
+            text="«Предпросмотр» — быстро (50 dpi)  ·  "
+                 "«Сканировать» — готовый документ",
+            fill="#8598ad", font=(FONT, 10),
+            width=max(240, w - 100), justify="center")
 
     def _on_preview_resize(self, _event=None):
         if self._resize_job is not None:
@@ -487,7 +528,25 @@ class ScanApp:
         cw = max(1, int(round(x1 - x0)))
         ch = max(1, int(round(y1 - y0)))
         w, h = self.current_image.size
-        self.result_info_var.set(f"Рамка: {cw} × {ch} px из {w} × {h}")
+        if self._display_is_preview:
+            _dpi, _color, preset, _calib = self._current_settings()
+            out_w, out_h = preset_output_size(preset)
+            mm_w = cw / w * out_w
+            mm_h = ch / h * out_h
+            self.result_info_var.set(
+                f"Рамка: {cw} × {ch} px  ·  ≈ {mm_w:.0f} × {mm_h:.0f} мм  ·  "
+                f"{self.current_dpi} dpi")
+        else:
+            self.result_info_var.set(f"Рамка: {cw} × {ch} px из {w} × {h}")
+
+    def _preview_info_text(self):
+        if self.current_image is None:
+            return "Предпросмотр ещё не выполнялся"
+        img = self.current_image
+        _dpi, _color, preset, _calib = self._current_settings()
+        out_w, out_h = preset_output_size(preset)
+        return (f"Предпросмотр: {img.width} × {img.height} px  ·  "
+                f"{self.current_dpi} dpi  ·  ≈ {out_w:.0f} × {out_h:.0f} мм")
 
     def enter_crop_mode(self):
         if self.current_image is None or self.scanning:
@@ -498,9 +557,19 @@ class ScanApp:
         self._crop_drag = None
         self.normal_toolbar.pack_forget()
         self.crop_toolbar.pack(side="left")
-        self.footer_hint_var.set("Enter — применить  ·  Esc — отмена")
-        self.status_var.set("Рамка подрезки: потяните за угол или сторону, "
-                            "чтобы выбрать область.")
+        if self._display_is_preview:
+            self.crop_apply_btn.configure(text="Сканировать область")
+            self.crop_cancel_btn.configure(text="Убрать рамку")
+            self.footer_hint_var.set(
+                "Enter — скан области  ·  Esc — убрать рамку")
+            self.status_var.set(
+                "Рамка: тяните за угол или сторону; скан пойдёт только по ней.")
+        else:
+            self.crop_apply_btn.configure(text="Применить обрезку")
+            self.crop_cancel_btn.configure(text="Отмена")
+            self.footer_hint_var.set("Enter — применить  ·  Esc — отмена")
+            self.status_var.set("Рамка подрезки: потяните за угол или сторону, "
+                                "чтобы выбрать область.")
         self.status_label.configure(fg=MUTED)
         self._render_preview()
         self._update_crop_info()
@@ -512,11 +581,24 @@ class ScanApp:
         self._crop_drag = None
         self.crop_toolbar.pack_forget()
         self.normal_toolbar.pack(side="left")
-        self.footer_hint_var.set("Ctrl+S — сохранить")
+        if self._display_is_preview:
+            self.footer_hint_var.set(
+                "F5 — сканировать всю область  ·  F6 — предпросмотр")
+        else:
+            self.footer_hint_var.set("Ctrl+S — сохранить")
         self._set_crop_cursor("")
 
     def cancel_crop_mode(self):
         if not self.crop_mode:
+            return
+        if self._display_is_preview:
+            self._exit_crop_mode()
+            self._render_preview()
+            self.result_info_var.set(self._preview_info_text())
+            self._update_controls()
+            self._set_status(
+                "Рамка убрана — скан пойдёт по всей области. "
+                "«Рамка подрезки» вернёт её.")
             return
         self._exit_crop_mode()
         self._render_preview()
@@ -526,6 +608,10 @@ class ScanApp:
 
     def apply_crop(self):
         if not self.crop_mode or self.current_image is None or self.crop_box is None:
+            return
+        if self._display_is_preview:
+            # Рамка на предпросмотре задаёт область финального скана.
+            self.start_scan()
             return
         img = self.current_image
         w, h = img.size
@@ -585,7 +671,7 @@ class ScanApp:
         return None
 
     def _on_crop_press(self, event):
-        if not self.crop_mode or self.current_image is None:
+        if not self.crop_mode or self.current_image is None or self.scanning:
             return
         hit = self._crop_hit_test(event.x, event.y)
         if hit is None:
@@ -604,7 +690,8 @@ class ScanApp:
     def _on_crop_drag_motion(self, event):
         drag = self._crop_drag
         if (not self.crop_mode or drag is None
-                or self.current_image is None or self.crop_box is None):
+                or self.current_image is None or self.crop_box is None
+                or self.scanning):
             return
         point = self._canvas_to_image(event.x, event.y)
         if point is None:
@@ -653,7 +740,8 @@ class ScanApp:
             self._set_crop_cursor("crosshair")
 
     def _on_crop_hover(self, event):
-        if not self.crop_mode or self._crop_drag is not None:
+        if (not self.crop_mode or self._crop_drag is not None
+                or self.scanning):
             return
         hit = self._crop_hit_test(event.x, event.y)
         cursor_name = {
@@ -674,12 +762,12 @@ class ScanApp:
             self._set_crop_cursor("crosshair")
 
     def _on_return_key(self, _event=None):
-        if self.crop_mode:
+        if self.crop_mode and not self.scanning:
             self.apply_crop()
             return "break"
 
     def _on_escape_key(self, _event=None):
-        if self.crop_mode:
+        if self.crop_mode and not self.scanning:
             self.cancel_crop_mode()
             return "break"
 
@@ -707,23 +795,187 @@ class ScanApp:
 
         threading.Thread(target=work, daemon=True).start()
 
+    # ---------- предустановки режимов ----------
+    def _initial_recipe(self):
+        saved = _load_main_settings()
+        rid = str(saved.get("recipe_id") or "")
+        recipe = next((r for r in self.recipes if r["id"] == rid), None)
+        if recipe is not None:
+            return recipe
+        want_mode = MODES[0] if saved.get("color", True) else MODES[1]
+        want_dpi = f"{saved.get('dpi', 300)} dpi"
+        want_fmt = next((title for title, code in PRESETS
+                         if code == saved.get("preset")), PRESETS[0][0])
+        return next((r for r in self.recipes
+                     if r["mode"] == want_mode and r["dpi"] == want_dpi
+                     and r["format"] == want_fmt), self.recipes[0])
+
+    def _apply_recipe_fields(self, recipe):
+        if not recipe:
+            return
+        self.recipe_var.set(recipe["name"])
+        self.mode_var.set(recipe["mode"])
+        self.dpi_var.set(recipe["dpi"])
+        self.preset_var.set(recipe["format"])
+
+    def _matching_recipe(self):
+        for recipe in self.recipes:
+            if (recipe["mode"] == self.mode_var.get()
+                    and recipe["dpi"] == self.dpi_var.get()
+                    and recipe["format"] == self.preset_var.get()):
+                return recipe["name"]
+        return CUSTOM_RECIPE
+
+    def _update_recipe_button(self):
+        matched = next((r for r in self.recipes
+                        if r["name"] == self.recipe_var.get()), None)
+        self.edit_recipe_btn.configure(
+            text="Создать…" if matched is None else "Изменить…")
+
+    def _rebuild_recipe_radios(self):
+        frame = getattr(self, "recipe_radios_frame", None)
+        if frame is None:
+            return
+        for child in frame.winfo_children():
+            child.destroy()
+        names = [r["name"] for r in self.recipes] + [CUSTOM_RECIPE]
+        current = self.recipe_var.get()
+        if current and current not in names:
+            names.append(current)
+        self.recipe_radios = {}
+        for name in names:
+            rb = tk.Radiobutton(
+                frame, text=name, variable=self.recipe_var, value=name,
+                command=self._on_recipe_changed, bg=CARD, fg=INK,
+                activebackground="#eef4ff", activeforeground=INK,
+                selectcolor="#dcebff", highlightthickness=0, bd=0,
+                anchor="w", justify="left", wraplength=270,
+                font=(FONT, 10), padx=2, pady=1)
+            rb.pack(anchor="w", fill="x")
+            self.recipe_radios[name] = rb
+        self._update_a4_hint()
+
+    def _update_a4_hint(self):
+        label = getattr(self, "a4_hint", None)
+        if label is None:
+            return
+        if self.preset_var.get() == PRESETS[0][0]:
+            label.grid()
+        else:
+            label.grid_remove()
+
+    def _refresh_recipe_choices(self, select=None):
+        if select is not None:
+            self.recipe_var.set(select)
+        self._rebuild_recipe_radios()
+        self._update_recipe_button()
+        self._update_a4_hint()
+
+    def _on_recipe_changed(self, _event=None):
+        if self.scanning:
+            return
+        chosen = next((r for r in self.recipes
+                       if r["name"] == self.recipe_var.get()), None)
+        if chosen is None:
+            self._update_recipe_button()
+            self._update_a4_hint()
+            return
+        self._apply_recipe_fields(chosen)
+        self._update_recipe_button()
+        self._update_a4_hint()
+        self._on_settings_changed()
+        self._save_main_selection()
+
+    def _on_settings_changed(self, _event=None):
+        if self.scanning:
+            return
+        if (self._display_is_preview
+                and self.preview_sig != self._settings_sig()):
+            self._clear_preview()
+            self._set_status("Режим изменён — сделайте предпросмотр заново "
+                             "или нажмите «Сканировать».")
+
+    def _save_main_selection(self):
+        rid = next((r["id"] for r in self.recipes
+                    if r["name"] == self.recipe_var.get()), "")
+        dpi, color, preset, calib = self._current_settings()
+        _save_main_settings(rid, dpi=dpi, color=color, preset=preset,
+                            calibration=calib)
+
+    def edit_recipe(self):
+        """Редактор предустановки (тот же, что в окне PaperPort)."""
+        if self.scanning:
+            return
+        existing = next((r for r in self.recipes
+                         if r["name"] == self.recipe_var.get()), None)
+        dpi, color, _preset, _calib = self._current_settings()
+        if existing is not None:
+            initial = dict(existing)
+        else:
+            initial = {
+                "name": "",
+                "mode": MODES[0] if color else MODES[1],
+                "format": self.preset_var.get(),
+                "dpi": self.dpi_var.get(),
+            }
+        host = type("_RecipeEditorHost", (), {})()
+        host.root = self.root
+        host.recipes = list(self.recipes)
+        result = TwainScanDialog._open_recipe_editor(host, existing, initial)
+        self.recipes = list(host.recipes)
+        if result is None:
+            return
+        action, recipe = result
+        if action == "saved":
+            self._refresh_recipe_choices(select=recipe["name"])
+            self._apply_recipe_fields(recipe)
+        else:
+            current = next((r for r in self.recipes
+                            if r["name"] == self.recipe_var.get()),
+                           self.recipes[0])
+            self._refresh_recipe_choices(select=current["name"])
+            self._apply_recipe_fields(current)
+        self._update_recipe_button()
+        self._update_a4_hint()
+        self._on_settings_changed()
+        self._save_main_selection()
+
     # ---------- управление сканированием ----------
-    def _selected_settings(self):
+    def _current_settings(self):
         color = self.mode_var.get() == MODES[0]
         try:
             dpi = int(self.dpi_var.get().split()[0])
         except Exception:
             dpi = 300
-        preset = next((code for title, code in PRESETS if title == self.preset_var.get()), "A4")
+        preset = next((code for title, code in PRESETS
+                       if title == self.preset_var.get()), "A4")
+        return dpi, color, preset, bool(self.calib_var.get())
+
+    def _settings_sig(self):
+        dpi, color, preset, calib = self._current_settings()
+        return (dpi, color, preset, calib)
+
+    def _selected_settings(self):
+        dpi, color, preset, _calib = self._current_settings()
         return preset_request(preset, dpi=dpi, color=color)
+
+    def _reset_action_button_texts(self):
+        self.preview_btn.configure(text="Предпросмотр  (F6)")
+        self.scan_btn.configure(text="Сканировать  (F5)")
 
     def _tick_scan_timer(self):
         self._scan_timer_job = None
-        if not self.scanning or self._scan_started_at is None:
+        if (not self.scanning or self._scan_started_at is None
+                or self._shutting_down):
             return
         elapsed = time.monotonic() - self._scan_started_at
-        self.elapsed_var.set(
-            f"Время сканирования: {_format_duration(elapsed)}")
+        prefix = "Предпросмотр" if self._job_kind == "preview" else "Сканирование"
+        self.elapsed_var.set(f"{prefix}: {_format_duration(elapsed)}")
+        btn = self.preview_btn if self._job_kind == "preview" else self.scan_btn
+        try:
+            btn.configure(text=f"{prefix}: {_format_duration(elapsed)}")
+        except tk.TclError:
+            pass
         if self.root.winfo_exists():
             self._scan_timer_job = self.root.after(250, self._tick_scan_timer)
 
@@ -739,118 +991,242 @@ class ScanApp:
         elapsed = time.monotonic() - self._scan_started_at
         self._scan_started_at = None
         self._last_scan_elapsed = elapsed
-        self.elapsed_var.set(
-            f"Время сканирования: {_format_duration(elapsed)}")
+        prefix = "Предпросмотр" if self._job_kind == "preview" else "Сканирование"
+        self.elapsed_var.set(f"{prefix}: {_format_duration(elapsed)}")
+        btn = self.preview_btn if self._job_kind == "preview" else self.scan_btn
+        try:
+            btn.configure(text=f"{prefix}: {_format_duration(elapsed)}")
+        except tk.TclError:
+            pass
         try:
             self.elapsed_label.configure(fg="#1a7f37" if success else MUTED)
         except tk.TclError:
             pass
         return elapsed
 
-    def start_scan(self):
+    def _close_engine_main(self, fast: bool = False):
+        engine = self.engine
+        self.engine = None
+        if engine is not None:
+            try:
+                engine.close(fast=fast)
+            except Exception:
+                pass
+
+    def _update_controls(self):
+        busy = self.scanning
+        for rb in getattr(self, "recipe_radios", {}).values():
+            rb.configure(state="disabled" if busy else "normal")
+        for cb in (self.mode_cb, self.dpi_cb, self.preset_cb):
+            cb.configure(state="disabled" if busy else "readonly")
+        self.edit_recipe_btn.configure(state="disabled" if busy else "normal")
+        self.calib_chk.configure(state="disabled" if busy else "normal")
+        self.preview_btn.configure(state="disabled" if busy else "normal")
+        self.scan_btn.configure(state="disabled" if busy else "normal")
+        self.cancel_btn.configure(state="normal" if busy else "disabled")
+        self.cancel_btn.configure(text="Остановить" if busy else "Отмена")
+        for btn in (self.crop_apply_btn, self.crop_cancel_btn):
+            btn.configure(state="disabled" if busy else "normal")
+        has_img = self.current_image is not None
+        has_result = has_img and not self._display_is_preview
+        self.crop_btn.configure(state="normal" if (has_img and not busy) else "disabled")
+        can_result = has_result and not busy and not self.crop_mode
+        for btn in (self.rotate_left_btn, self.rotate_right_btn, self.save_btn):
+            btn.configure(state="normal" if can_result else "disabled")
+        self.filemenu.entryconfigure(
+            "Сохранить изображение…",
+            state="normal" if can_result else "disabled")
+
+    def _clear_preview(self):
+        if self.crop_mode and self._display_is_preview:
+            self._exit_crop_mode()
+        self.current_image = None
+        self._display_is_preview = False
+        self.preview_sig = None
+        self._preview_geom = None
+        self._render_preview()
+        self.result_info_var.set("Предпросмотр ещё не выполнялся")
+        self.right_title.configure(text="Результат")
+        self.footer_hint_var.set("F6 — предпросмотр  ·  F5 — сканировать")
+        self._update_controls()
+
+    def _set_status(self, text, fg=MUTED):
+        self.status_var.set(text)
+        self.status_label.configure(fg=fg)
+
+    # ---------- запуск предпросмотра / скана ----------
+    def start_preview(self):
         if self.scanning:
             return
         if self.crop_mode:
+            self._exit_crop_mode()
+        dpi, color, preset, calibration = self._current_settings()
+        # Быстрый предпросмотр: 50 dpi и без калибровки.
+        self._start_job("preview", min(dpi, 50), color, preset, calibration)
+
+    def start_scan(self):
+        if self.scanning:
+            return
+        if self.crop_mode and not self._display_is_preview:
             self.cancel_crop_mode()
-        preset = next((code for title, code in PRESETS
-                       if title == self.preset_var.get()), "A4")
-        rotate = preset_rotated(preset)
-        request = self._selected_settings()
+        dpi, color, preset, calibration = self._current_settings()
+        self._start_job("scan", dpi, color, preset, calibration)
+
+    def _start_job(self, kind, scan_dpi, color, preset, calibration):
         self.scanning = True
+        self.cancel_event = threading.Event()
+        self._job_kind = kind
+        self._job_started_at = time.monotonic()
+        self._last_scan_elapsed = None
         if self._scan_timer_job is not None:
             try:
                 self.root.after_cancel(self._scan_timer_job)
             except Exception:
                 pass
             self._scan_timer_job = None
-        self._scan_started_at = time.monotonic()
-        self._last_scan_elapsed = None
-        self.elapsed_var.set("Время сканирования: 00:00")
-        self.elapsed_label.configure(fg=ACCENT)
+        prefix = "Предпросмотр" if kind == "preview" else "Сканирование"
+        self._reset_action_button_texts()
+        self.elapsed_var.set(f"{prefix}: 00:00")
+        if kind == "preview":
+            self.preview_btn.configure(text="Предпросмотр: 00:00")
+        else:
+            self.scan_btn.configure(text="Сканирование: 00:00")
+        try:
+            self.elapsed_label.configure(fg=ACCENT)
+        except tk.TclError:
+            pass
         self._scan_timer_job = self.root.after(250, self._tick_scan_timer)
-        self.cancel_event = threading.Event()
-        self.scan_btn.configure(state="disabled")
-        self.cancel_btn.configure(state="normal")
-        self.mode_cb.configure(state="disabled")
-        self.dpi_cb.configure(state="disabled")
-        self.preset_cb.configure(state="disabled")
-        self.calib_chk.configure(state="disabled")
+        self._update_controls()
         self.progress.start(14)
-        self.status_var.set("Подключение к сканеру…")
-        self.status_label.configure(fg=MUTED)
+        self._set_status("Подготовка сканера…")
 
-        if self.engine is None:
-            self.engine = ScanEngine(log=lambda s: self.events.put(("status", s)))
-        do_cal = bool(self.calib_var.get())
-        cancel_event = self.cancel_event
-
-        def work():
-            try:
-                self.events.put(("status", "Открываю сканер…"))
-                if not self.engine.opened:
-                    self.engine.open()
-                image = self.engine.scan(
-                    request, do_calibration=do_cal,
-                    progress=lambda s: self.events.put(("status", s)),
-                    should_cancel=cancel_event.is_set,
-                )
+        request = preset_request(preset, dpi=scan_dpi, color=color)
+        rotate = preset_rotated(preset)
+        # Если перед нами предпросмотр и пользователь задал рамку — финальный
+        # скан идёт сразу только по этой области (как в окне PaperPort).
+        if (kind == "scan" and self._display_is_preview
+                and self.crop_box is not None and self.current_image is not None
+                and self.preview_sig == self._settings_sig()):
+            pw, ph = self.current_image.size
+            bx0, by0, bx1, by1 = self.crop_box
+            full = (bx0 <= 0.5 and by0 <= 0.5
+                    and bx1 >= pw - 0.5 and by1 >= ph - 0.5)
+            if not full:
                 if rotate:
-                    # A4 на стекле лежал боком (297 × 210); возвращаем портрет.
-                    image = np.ascontiguousarray(np.rot90(image, k=-1))
-                info_w, info_h = (request.ys, request.xs) if rotate else (
-                    request.xs, request.ys)
-                self.events.put(("image", image, request.xdpi,
-                                 request.color, info_w, info_h))
-            except ScanCancelled:
-                self.events.put(("cancelled",))
-            except Exception as exc:
-                detail = traceback.format_exc()
-                _write_error_log(detail)
-                self.events.put(("error", str(exc), detail))
-            finally:
-                self.events.put(("finished",))
+                    # Предпросмотр повёрнут по часовой из альбомного A4
+                    # 297 × 210: x_предпросмотра ↔ y_сканера.
+                    xs_mm = (by1 - by0) / ph * request.xs
+                    ys_mm = (bx1 - bx0) / pw * request.ys
+                    x0_mm = request.x0 + by0 / ph * request.xs
+                    y0_mm = request.y0 + (pw - bx1) / pw * request.ys
+                else:
+                    xs_mm = (bx1 - bx0) / pw * request.xs
+                    ys_mm = (by1 - by0) / ph * request.ys
+                    x0_mm = request.x0 + bx0 / pw * request.xs
+                    y0_mm = request.y0 + by0 / ph * request.ys
+                if xs_mm >= 1.0 and ys_mm >= 1.0:
+                    request = ms.ScanRequest(
+                        x0=x0_mm, y0=y0_mm, xs=xs_mm, ys=ys_mm,
+                        xdpi=scan_dpi, ydpi=scan_dpi, depth=8, color=color,
+                        mbs=False, mds=True, mas=False, lamp=True,
+                        backtrack=False)
+        info_w, info_h = ((request.ys, request.xs) if rotate
+                          else (request.xs, request.ys))
 
-        threading.Thread(target=work, daemon=True).start()
+        do_calibration = bool(calibration) and kind == "scan"
+        prev_worker = self._worker_thread
+        if prev_worker is not None and not prev_worker.is_alive():
+            prev_worker = None
+        worker = threading.Thread(
+            target=self._worker,
+            args=(kind, request, do_calibration, rotate,
+                  info_w, info_h, prev_worker), daemon=True)
+        self._worker_thread = worker
+        worker.start()
+
+    def _worker(self, kind, request, do_calibration, rotate,
+                info_w, info_h, wait_worker=None):
+        def report(text):
+            self.events.put(("status", text))
+
+        try:
+            if wait_worker is not None:
+                # Предыдущий результат уже показан, но каретка ещё паркуется.
+                wait_worker.join(timeout=70)
+            if self.engine is None:
+                self.engine = ScanEngine(log=report)
+            if not self.engine.opened:
+                self.events.put(("status", "Открываю сканер…"))
+                self.engine.open()
+            image = self.engine.scan(
+                request, do_calibration=do_calibration, progress=report,
+                should_cancel=self.cancel_event.is_set,
+                # Показываем результат сразу, не дожидаясь возврата каретки.
+                finish_device=False)
+            if rotate:
+                image = np.ascontiguousarray(np.rot90(image, k=-1))
+            self.events.put(("result", kind, image, int(request.xdpi),
+                             bool(request.color), float(info_w), float(info_h)))
+            try:
+                if self.engine is not None:
+                    self.engine.park_after_scan()
+            except Exception as exc:
+                self.events.put(("status", f"Парковка каретки: {exc}"))
+            finally:
+                self.events.put(("parked", kind))
+        except ScanCancelled:
+            self._close_engine_main(fast=True)
+            self.events.put(("cancelled", kind))
+        except Exception as exc:
+            detail = traceback.format_exc()
+            _write_error_log(detail)
+            self._close_engine_main(fast=True)
+            self.events.put(("error", kind, str(exc), detail))
 
     def cancel_scan(self):
         if self.scanning and self.cancel_event is not None:
             self.cancel_event.set()
             self.cancel_btn.configure(state="disabled")
-            self.status_var.set("Останавливаю сканер…")
+            self._set_status("Останавливаю сканер…")
 
-    def _finish_scanning_ui(self):
+    def _on_preview_result(self, image, dpi, color, xs, ys):
         self.scanning = False
-        self.progress.stop()
-        self.scan_btn.configure(state="normal")
-        self.cancel_btn.configure(state="disabled")
-        self.mode_cb.configure(state="readonly")
-        self.dpi_cb.configure(state="readonly")
-        self.preset_cb.configure(state="readonly")
-        self.calib_chk.configure(state="normal")
-        if self.closing_after_scan:
-            self._shutdown()
-            return True
-        return False
-
-    def _on_image(self, image, dpi, color, xs, ys):
+        self._parking = True
+        self._display_is_preview = True
         self.current_image = Image.fromarray(image)
         self.current_dpi = int(dpi)
         self.current_color = bool(color)
-        w, h = self.current_image.size
-        depth = "цветной" if color else "оттенки серого"
-        self.result_info_var.set(
-            f"{w} × {h} px  ·  {dpi} dpi  ·  {depth}  ·  {xs:.0f} × {ys:.0f} мм")
+        self.preview_sig = self._settings_sig()
+        self._preview_geom = None
         elapsed = self._stop_scan_timer(success=True)
-        self.status_var.set(
-            f"Готово за {_format_duration(elapsed)}. Изображение можно сохранить.")
-        self.status_label.configure(fg="#1a7f37")
-        self.save_btn.configure(state="normal")
-        self.rotate_left_btn.configure(state="normal")
-        self.rotate_right_btn.configure(state="normal")
-        self.crop_btn.configure(state="normal")
+        self.progress.stop()
+        self.right_title.configure(text="Предпросмотр")
+        self._update_controls()
+        # Рамка обрезки показывается сразу после предпросмотра.
+        self.enter_crop_mode()
+        self._set_status(
+            f"Предпросмотр готов за {_format_duration(elapsed)}. "
+            "Рамка показана — измените её и нажмите «Сканировать» (F5).")
+
+    def _on_image(self, image, dpi, color, xs, ys):
+        self.scanning = False
+        self._parking = True
+        self._display_is_preview = False
+        self.preview_sig = None
+        self.current_image = Image.fromarray(image)
+        self.current_dpi = int(dpi)
+        self.current_color = bool(color)
+        elapsed = self._stop_scan_timer(success=True)
+        self.progress.stop()
         if self.crop_mode:
             self._exit_crop_mode()
-        self.filemenu.entryconfigure("Сохранить изображение…", state="normal")
+        self.right_title.configure(text="Результат")
+        self._update_controls()
+        self._refresh_result_info()
+        self._set_status(
+            f"Готово за {_format_duration(elapsed)}. "
+            "Можно повернуть, обрезать или сохранить.",
+            fg="#1a7f37")
         self._render_preview()
 
     def _poll_events(self):
@@ -867,35 +1243,56 @@ class ScanApp:
                 elif kind == "status":
                     if self.scanning:
                         self.status_var.set(msg[1])
-                elif kind == "image":
-                    self._on_image(*msg[1:])
+                elif kind == "result":
+                    job = msg[1]
+                    if job == "preview":
+                        self._on_preview_result(*msg[2:])
+                    else:
+                        self._on_image(*msg[2:])
+                elif kind == "parked":
+                    self._parking = False
+                    if self.closing_after_scan and not self.scanning:
+                        self._shutdown()
+                        return
                 elif kind == "cancelled":
-                    elapsed = self._stop_scan_timer(success=False)
-                    self.status_var.set(
-                        f"Сканирование отменено ({_format_duration(elapsed)}).")
-                    self.status_label.configure(fg=MUTED)
-                elif kind == "error":
-                    self._stop_scan_timer(success=False)
-                    self.status_var.set("Ошибка сканирования.")
-                    self.status_label.configure(fg="#b42318")
+                    job = msg[1]
+                    self.scanning = False
+                    self._parking = False
                     self.progress.stop()
+                    prefix = "Предпросмотр" if job == "preview" else "Сканирование"
+                    elapsed = self._stop_scan_timer(success=False)
+                    self._update_controls()
+                    if self.closing_after_scan:
+                        self._shutdown()
+                        return
+                    verb = ("Предпросмотр отменён" if job == "preview"
+                            else "Сканирование отменено")
+                    self._set_status(
+                        f"{verb} ({_format_duration(elapsed)}).")
+                elif kind == "error":
+                    job = msg[1]
+                    self.scanning = False
+                    self._parking = False
+                    self.progress.stop()
+                    self._stop_scan_timer(success=False)
+                    self._update_controls()
+                    if self.closing_after_scan:
+                        self._shutdown()
+                        return
+                    self._set_status("Ошибка сканирования.", "#b42318")
                     messagebox.showerror(
                         "Не удалось выполнить сканирование",
-                        f"{msg[1]}\n\nПодробности записаны в last-error.log.",
+                        f"{msg[2]}\n\nПодробности записаны в last-error.log.",
                         parent=self.root)
-                elif kind == "finished":
-                    if self._scan_started_at is not None:
-                        self._stop_scan_timer(success=False)
-                    if self._finish_scanning_ui():
-                        return
         except queue.Empty:
             pass
-        if self.root.winfo_exists():
+        if not self._shutting_down and self.root.winfo_exists():
             self.root.after(80, self._poll_events)
 
     # ---------- результат ----------
     def rotate_image(self, degrees):
-        if self.current_image is None:
+        if (self.current_image is None or self.scanning
+                or self._display_is_preview):
             return
         if self.crop_mode:
             self._exit_crop_mode()
@@ -908,6 +1305,13 @@ class ScanApp:
 
     def save_image(self):
         if self.current_image is None:
+            return
+        if self._display_is_preview:
+            self._set_status(
+                "Это предпросмотр. Нажмите «Сканировать» (F5), чтобы "
+                "получить готовый документ.")
+            return
+        if self.scanning:
             return
         if self.crop_mode:
             self.status_var.set("Сначала примените или отмените рамку подрезки.")
@@ -963,20 +1367,42 @@ class ScanApp:
                     "Сканирование ещё выполняется. Остановить его и закрыть программу?",
                     parent=self.root):
                 self.closing_after_scan = True
-                self.cancel_event.set()
+                if self.cancel_event is not None:
+                    self.cancel_event.set()
+                self.cancel_btn.configure(state="disabled")
+                self._set_status("Останавливаю сканер и закрываю…")
+            return
+        if (self._parking and self._worker_thread is not None
+                and self._worker_thread.is_alive()):
+            # Результат уже показан, но каретка ещё паркуется в фоне.
+            self.closing_after_scan = True
+            self.preview_btn.configure(state="disabled")
+            self.scan_btn.configure(state="disabled")
+            self.cancel_btn.configure(state="disabled")
+            self._set_status("Завершаю парковку каретки…")
             return
         self._shutdown()
 
     def _shutdown(self):
-        try:
-            if self.engine is not None:
-                self.engine.close()
-        except Exception:
-            pass
+        if self._shutting_down:
+            return
+        self._shutting_down = True
+        self._close_engine_main(fast=True)
         try:
             self.root.destroy()
         except Exception:
             pass
+
+    def run(self) -> int:
+        try:
+            self.root.mainloop()
+        finally:
+            worker = self._worker_thread
+            if worker is not None and worker.is_alive():
+                # Даём фоновой парковке завершиться после закрытия окна.
+                worker.join(timeout=90)
+            self._close_engine_main(fast=True)
+        return 0
 
 
 def main():
@@ -989,11 +1415,39 @@ def main():
     app = ScanApp(root)
     if smoke:
         root.after(2500, app._shutdown)
-    root.mainloop()
-    return 0
+    return app.run()
 
 
 TWAIN_SETTINGS_FILE = "twain-settings.json"
+MAIN_SETTINGS_FILE = "main-settings.json"
+
+
+def _load_main_settings() -> dict:
+    import json
+    try:
+        path = _app_data_dir() / MAIN_SETTINGS_FILE
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_main_settings(recipe_id: str = "", dpi: int = 300,
+                        color: bool = True, preset: str = "A4",
+                        calibration: bool = True) -> None:
+    import json
+    try:
+        path = _app_data_dir() / MAIN_SETTINGS_FILE
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({
+            "recipe_id": str(recipe_id or ""),
+            "dpi": int(dpi),
+            "color": bool(color),
+            "preset": str(preset),
+            "calibration": bool(calibration),
+        }, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception:
+        pass
 
 
 def _load_twain_settings() -> dict:
