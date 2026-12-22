@@ -345,6 +345,22 @@ class ScanEngine:
         except Exception:
             pass
 
+    def park_after_scan(self) -> None:
+        """Остановить каретку и вернуть домой, оставив устройство открытым.
+
+        Используется после раннего показа предпросмотра: изображение уже
+        отдано в UI, а парковка идёт в фоновом потоке перед следующим сканом.
+        """
+        if not self.opened:
+            return
+        try:
+            self.device.stop_scan()
+            self.device.wait_for_positioning(timeout=30)
+            self.device.carriage_home()
+            self.device.wait_for_positioning(timeout=30)
+        except Exception:
+            pass
+
     def _assemble_gray(self, raw_lines: list[bytes], params: ms.ScanParameters,
                        finish_device: bool = True) -> np.ndarray:
         # отбрасываем overscan в начале (для данной модели у серого он 0)

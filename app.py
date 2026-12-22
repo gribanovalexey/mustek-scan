@@ -2133,13 +2133,16 @@ class TwainScanDialog:
                         f" preview={crop['preview_size']}{region_note}")
         self._log(f"start {kind}: out={self.out} dpi={scan_dpi} color={color} "
                   f"preset={preset} calibration={do_calibration}{crop_log}")
+        prev_worker = self._worker_thread
+        if prev_worker is not None and not prev_worker.is_alive():
+            prev_worker = None
         self._worker_thread = threading.Thread(
             target=self._worker,
-            args=(kind, request, do_calibration, post_crop),
+            args=(kind, request, do_calibration, post_crop, prev_worker),
             daemon=True)
         self._worker_thread.start()
 
-    def _worker(self, kind, request, do_calibration, crop=None):
+    def _worker(self, kind, request, do_calibration, crop=None, wait_worker=None):
         started = time.monotonic()
 
         def report(text):
@@ -2147,6 +2150,12 @@ class TwainScanDialog:
             self.events.put(("status", text))
 
         try:
+            if wait_worker is not None:
+                # Предыдущий предпросмотр уже показан, но ещё паркует
+                # каретку в фоне. Новый скан начинаем только после этого.
+                wait_worker.join(timeout=70)
+                if wait_worker.is_alive():
+                    self._log("previous preview parking still running")
             if self.engine is None:
                 self.engine = ScanEngine(log=self._log)
             if not self.engine.opened:
@@ -2154,10 +2163,10 @@ class TwainScanDialog:
             image = self.engine.scan(
                 request, do_calibration=do_calibration, progress=report,
                 should_cancel=self.cancel_event.is_set,
-                # Финальный скан: BMP сохраняется и отдаётся в PaperPort
-                # сразу после чтения строк. Возврат каретки и выключение
-                # лампы идут фоном в finally/close — данные не ждут парковки.
-                finish_device=(kind != "scan"))
+                # Не ждём парковку каретки до отдачи результата:
+                # предпросмотр показывается сразу, BMP для PaperPort
+                # сохраняется сразу, а парковка/закрытие идут фоном.
+                finish_device=False)
             if kind == "scan":
                 pil = Image.fromarray(image)
                 if crop is not None:
@@ -2188,7 +2197,23 @@ class TwainScanDialog:
                 ready_tmp.write_text("ok\n", encoding="ascii")
                 os.replace(ready_tmp, self.ready_path)
                 self._log("bmp ready for TWAIN transfer")
+            else:
+                self._log(f"preview captured: {image.shape} "
+                          f"elapsed={time.monotonic() - started:.1f}s")
             self.events.put(("result", kind, image, request.xdpi))
+            if kind == "preview":
+                # Сначала событие result — UI сразу показывает предпросмотр.
+                # Каретку возвращаем домой уже после этого, в этом же фоновом
+                # потоке; движок остаётся открытым для финального скана.
+                self._log("preview shown; parking carriage…")
+                try:
+                    if self.engine is not None:
+                        self.engine.park_after_scan()
+                except Exception as exc:
+                    self._log(f"park after preview: {exc}")
+                finally:
+                    self._log("preview parking finished")
+                    self.events.put(("parked", "preview"))
         except ScanCancelled:
             self._log(f"cancelled by user after {time.monotonic() - started:.1f}s")
             # Закрываем движок в фоновом потоке, чтобы окно и PaperPort не
@@ -2236,6 +2261,11 @@ class TwainScanDialog:
                         self.cancel_btn.configure(state="disabled")
                         self.root.after(250, self._finish_success)
                         return
+                elif kind == "parked":
+                    if self._close_when_stopped and not self.busy:
+                        self.result_code = 5
+                        self._shutdown()
+                        return
                 elif kind == "cancelled":
                     job = msg[1]
                     self.busy = False
@@ -2280,6 +2310,14 @@ class TwainScanDialog:
             self._close_when_stopped = True
             if self.cancel_event is not None:
                 self.cancel_event.set()
+            self.cancel_btn.configure(state="disabled")
+            self._set_status("Останавливаю сканирование…")
+            return
+        worker = self._worker_thread
+        if worker is not None and worker.is_alive():
+            # Предпросмотр уже показан, но каретка ещё паркуется в фоне.
+            # Закроемся, когда фоновый поток вернёт её домой.
+            self._close_when_stopped = True
             self.cancel_btn.configure(state="disabled")
             self._set_status("Останавливаю сканирование…")
             return
